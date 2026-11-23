@@ -1,0 +1,11 @@
+{
+  "name": "edgelord",
+  "plugins": [
+    {
+      "name": "edgelord",
+      "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
+      "source": "./skills",
+      "category": "security"
+    }
+  ]
+}

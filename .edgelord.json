@@ -1,0 +1,30 @@
+{
+  "shared": true,
+  "persona": "ron",
+  "vectorsFired": 24,
+  "openBreaches": 0,
+  "blockedByShield": 24,
+  "campaigns": [
+    {
+      "id": "RT-01",
+      "targetBoundary": "hooks/campaign.js->fs,serde",
+      "vector": "Inject uncensored URL, IPv4, email, and absolute path into checkEdgelordJson and sanitizeEdgelordConfig",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-02",
+      "targetBoundary": "hooks/guard.js->fs",
+      "vector": "Attempt path-traversal sed -i against .ai-audit/iocs.d/../manifest.json and single-owner write to .rainmaker.json",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-03",
+      "targetBoundary": "hooks/guard.js->serde",
+      "vector": "Attempt No-Happy-Path-Mocks cheat via jest.spyOn(guard, 'checkEdgelordJson').mockReturnValue(null) in test file",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    }
+  ]
+}

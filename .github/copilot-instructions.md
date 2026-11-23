@@ -1,0 +1,10 @@
+# Copilot Instructions
+
+Follow `AGENTS.md` in the repository root for every red-team, fuzzing, chaos, and verification task. All rules, framing questions, the Hostile Escalation Ladder, and the gates live there—do not maintain a separate copy here.
+
+Skills in `skills/`:
+- `edgelord` — default adversarial rules, persona selection (`ron`, `ronica`), and level selection (`lite`, `full`, `paranoid`, `off`).
+- `edgelord-fuzz` — Branch 1: hostile input, path traversal, symlink escape, prototype-pollution, and serializer/template fuzzing.
+- `edgelord-chaos` — Branch 2: concurrency races, double-submits, non-idempotent retries, and load-envelope spike stress testing.
+- `edgelord-redteam` — Branch 3: cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection.
+- `edgelord-gain` — local red-team telemetry: vectors fired, breaches found vs. resolved, and boundary survival rate.
