@@ -82,9 +82,12 @@ function sanitizeBoundaryTarget(entry) {
   }
   SENSITIVE_TEXT.lastIndex = 0;
   const [rawFile, rawSinks] = trimmed.split('->');
-  const norm = path.posix.normalize(String(rawFile || '').replace(/\\/g, '/').trim());
+  const rawPath = String(rawFile || '').trim();
+  if (!rawPath || /\.\.|%[0-9a-fA-F]{2}|\0/.test(rawPath)) return '';
+  const norm = path.posix.normalize(rawPath.replace(/\\/g, '/'));
   if (!norm || norm === '.' || norm.startsWith('/') || norm.startsWith('..') || !SAFE_PATH.test(norm)) return '';
   if (/^(?:Users|home|private|var|tmp|etc)\//.test(norm)) return '';
+  if (/(?:^|\/)(?:\.env(?:\.|$)|\.ai-audit(?:\/|$))/i.test(norm)) return '';
   if (!rawSinks) return norm;
   const sinks = rawSinks.split(',').map((s) => s.trim()).filter((s) => ALLOWED_SINKS.has(s));
   return sinks.length ? `${norm}->${sinks.join(',')}` : norm;
