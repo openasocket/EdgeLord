@@ -14,7 +14,7 @@
   - Add `verifyCampaigns(root, env)` in `hooks/campaign.js` that iterates over campaigns with `outcome === 'breach'` in `.edgelord.json`, executes each campaign's local test `reproducer` command via `spawnSync` (strictly rejecting shell metacharacters and allowing only safe test runner commands such as `node --test ...` or `npm test`), flips passing campaigns from `'breach'` to `'blocked'`, updates `openBreaches` and `blockedByShield`, and marks matching `from: "edgelord"` entries in `.rainmaker-inbox.jsonl` as `"status": "resolved"`.
   - Wire `/edgelord verify` (and `/ruckus verify`, `/ronnie verify`) in `hooks/prompt.js` and `pi-extension/index.js`.
 
-- [ ] Integrate Tier-2 `.ai-audit/` VIBES hotspot targeting and Tier-3 `~/.config/edgelord/telemetry/workspaces-meta.json` persistence in `hooks/campaign.js` and `hooks/session-start.js`:
+- [x] Integrate Tier-2 `.ai-audit/` VIBES hotspot targeting and Tier-3 `~/.config/edgelord/telemetry/workspaces-meta.json` persistence in `hooks/campaign.js` and `hooks/session-start.js`:
   - Add `readVibesHotspots(root)` in `hooks/campaign.js` to read `.ai-audit/annotations.jsonl` and `.ai-audit/incidents/` when present, extracting high-risk PRISM file paths and active incident IDs to surface in `formatEdgelordContext(root, env)`.
   - Add `syncTelemetryWorkspace(root, env)` in `hooks/campaign.js` (invoked on `writeEdgelordConfig` and `SessionStart`) that writes sanitized workspace campaign totals (`vectorsFired`, `openBreaches`, `blockedByShield`, `persona`, `updatedAtIso`) to `${configBase(env)}/edgelord/telemetry/workspaces-meta.json`.
 

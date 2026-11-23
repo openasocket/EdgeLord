@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
-const { normalizePersona, personaDisplayName, DEFAULT_PERSONA } = require('./lib');
+const { normalizePersona, personaDisplayName, DEFAULT_PERSONA, configBase } = require('./lib');
 
 const CREW_PEER_FILES = {
   rainmaker: '.rainmaker.json',
@@ -251,6 +251,9 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
     writeAtomicSync(sharedFile, JSON.stringify(merged, null, 2) + '\n');
     try { if (fs.existsSync(localFile)) fs.unlinkSync(localFile); } catch { /* ignore */ }
   }
+  try {
+    syncTelemetryWorkspace(root, env, merged);
+  } catch { /* best-effort telemetry sync */ }
   return merged;
 }
 
@@ -750,6 +753,181 @@ function formatCrewContext(root = process.cwd()) {
   return parts.length > 0 ? `Crew Peers [active] ${parts.join(' | ')}`.slice(0, 240) : '';
 }
 
+// Reads Tier-2 .ai-audit/annotations.jsonl and .ai-audit/incidents/ to identify high-risk PRISM hotspots and active incidents.
+function readVibesHotspots(root = process.cwd()) {
+  const hotspots = [];
+  const incidents = [];
+  if (!root || !fs.existsSync(root)) return { hotspots, incidents };
+
+  const addHotspot = (candidate) => {
+    const clean = sanitizeBoundaryTarget(String(candidate || ''));
+    if (clean && !hotspots.includes(clean)) hotspots.push(clean);
+  };
+
+  const isHighRiskRecord = (row) => {
+    if (!row || typeof row !== 'object') return false;
+    if (row.hotspot === true || row.highRisk === true || row.high_risk === true) return true;
+    const riskStr = String(
+      row.risk || row.risk_level || row.riskLevel || row.severity || row.level || row.prism_risk || row.prismRisk || ''
+    ).trim().toLowerCase();
+    if (riskStr) {
+      if (/^(?:low|none|info|minimal|trivial|safe|clean)$/.test(riskStr)) return false;
+      if (/^(?:high|critical|severe|elevated|p0|p1|hot|breach|danger)$/.test(riskStr)) return true;
+    }
+    const rawScore = row.riskScore ?? row.risk_score ?? row.score ?? row.prismScore ?? row.prism_score;
+    if (rawScore !== undefined && rawScore !== null && rawScore !== '') {
+      const score = Number(rawScore);
+      if (Number.isFinite(score)) {
+        if (score <= 1) return score >= 0.6;
+        if (score <= 10) return score >= 6;
+        return score >= 60;
+      }
+    }
+    return !riskStr;
+  };
+
+  const annotationsPath = path.join(root, '.ai-audit', 'annotations.jsonl');
+  if (fs.existsSync(annotationsPath)) {
+    try {
+      const lines = fs.readFileSync(annotationsPath, 'utf8').split('\n');
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        let row;
+        try {
+          row = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (isHighRiskRecord(row)) {
+          const singleFile = row.file || row.file_path || row.filePath || row.path || row.target || row.boundary;
+          if (singleFile) addHotspot(singleFile);
+          for (const listKey of ['files', 'hotspots', 'paths', 'targets']) {
+            if (Array.isArray(row[listKey])) {
+              for (const item of row[listKey]) {
+                if (typeof item === 'string') addHotspot(item);
+                else if (item && typeof item === 'object' && isHighRiskRecord(item)) {
+                  addHotspot(item.file || item.file_path || item.filePath || item.path || item.target);
+                }
+              }
+            }
+          }
+        } else if (Array.isArray(row.files)) {
+          for (const item of row.files) {
+            if (item && typeof item === 'object' && isHighRiskRecord(item)) {
+              addHotspot(item.file || item.file_path || item.filePath || item.path || item.target);
+            }
+          }
+        }
+      }
+    } catch { /* ignore unreadable annotations.jsonl */ }
+  }
+
+  const incidentsDir = path.join(root, '.ai-audit', 'incidents');
+  if (fs.existsSync(incidentsDir)) {
+    try {
+      const entries = fs.readdirSync(incidentsDir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        if (ent.name.startsWith('.')) continue;
+        if (ent.isDirectory()) {
+          const incFile = path.join(incidentsDir, ent.name, 'incident.json');
+          let active = true;
+          let incId = ent.name;
+          if (fs.existsSync(incFile)) {
+            try {
+              const incObj = JSON.parse(fs.readFileSync(incFile, 'utf8'));
+              if (incObj && typeof incObj === 'object') {
+                const status = String(incObj.status || '').trim().toLowerCase();
+                if (status === 'resolved' || status === 'closed') active = false;
+                if (incObj.id) incId = String(incObj.id);
+                const incTarget = incObj.file || incObj.file_path || incObj.filePath || incObj.path || incObj.boundary;
+                if (active && incTarget) addHotspot(incTarget);
+                if (active && Array.isArray(incObj.files)) {
+                  for (const f of incObj.files) addHotspot(f);
+                }
+              }
+            } catch { /* keep folder name */ }
+          }
+          if (active) {
+            const cleanId = sanitizeText(incId, 40);
+            if (cleanId && !incidents.includes(cleanId)) incidents.push(cleanId);
+          }
+        } else if (ent.isFile() && ent.name.endsWith('.json')) {
+          const incFile = path.join(incidentsDir, ent.name);
+          let active = true;
+          let incId = ent.name.replace(/\.json$/i, '');
+          try {
+            const incObj = JSON.parse(fs.readFileSync(incFile, 'utf8'));
+            if (incObj && typeof incObj === 'object') {
+              const status = String(incObj.status || '').trim().toLowerCase();
+              if (status === 'resolved' || status === 'closed') active = false;
+              if (incObj.id) incId = String(incObj.id);
+              const incTarget = incObj.file || incObj.file_path || incObj.filePath || incObj.path || incObj.boundary;
+              if (active && incTarget) addHotspot(incTarget);
+            }
+          } catch { /* use filename stem */ }
+          if (active) {
+            const cleanId = sanitizeText(incId, 40);
+            if (cleanId && !incidents.includes(cleanId)) incidents.push(cleanId);
+          }
+        }
+      }
+    } catch { /* ignore unreadable incidents dir */ }
+  }
+
+  return { hotspots, incidents };
+}
+
+// Writes sanitized workspace campaign totals to Tier-3 ~/.config/edgelord/telemetry/workspaces-meta.json.
+function syncTelemetryWorkspace(root = process.cwd(), env = process.env, cfgOverride = null) {
+  const cfg = cfgOverride ? sanitizeEdgelordConfig(cfgOverride) : (readEdgelordConfig(root, env) || sanitizeEdgelordConfig({}));
+  const telemetryDir = path.join(configBase(env), 'edgelord', 'telemetry');
+  const metaFile = path.join(telemetryDir, 'workspaces-meta.json');
+  fs.mkdirSync(telemetryDir, { recursive: true, mode: 0o700 });
+
+  let existing = { workspaces: {} };
+  try {
+    if (fs.existsSync(metaFile)) {
+      const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+        if (!existing.workspaces || typeof existing.workspaces !== 'object' || Array.isArray(existing.workspaces)) {
+          existing.workspaces = {};
+        }
+      }
+    }
+  } catch {
+    existing = { workspaces: {} };
+  }
+
+  const resolvedRoot = path.resolve(root || process.cwd());
+  const hash = createHash('sha256').update(resolvedRoot).digest('hex').slice(0, 16);
+  const name = sanitizeText(path.basename(resolvedRoot).replace(/[^\w.-]/g, '_') || 'workspace', 48);
+  const wsKey = `${name}-${hash}`;
+  const updatedAtIso = new Date().toISOString();
+
+  const entry = {
+    id: wsKey,
+    name,
+    persona: normalizePersona(cfg.persona) || DEFAULT_PERSONA,
+    vectorsFired: Number(cfg.vectorsFired) || 0,
+    openBreaches: Number(cfg.openBreaches) || 0,
+    blockedByShield: Number(cfg.blockedByShield) || 0,
+    updatedAtIso,
+  };
+
+  existing.workspaces[wsKey] = entry;
+  existing.persona = entry.persona;
+  existing.vectorsFired = entry.vectorsFired;
+  existing.openBreaches = entry.openBreaches;
+  existing.blockedByShield = entry.blockedByShield;
+  existing.updatedAtIso = updatedAtIso;
+
+  writeAtomicSync(metaFile, JSON.stringify(existing, null, 2) + '\n', { mode: 0o600 });
+  return entry;
+}
+
 function formatEdgelordContext(root = process.cwd(), env = process.env) {
   const cfg = readEdgelordConfig(root, env);
   const targets = selectBridgeTargets(root);
@@ -771,6 +949,14 @@ function formatEdgelordContext(root = process.cwd(), env = process.env) {
   } else if (targets.ingress.length > 0 || targets.internalSinks.length > 0) {
     const combined = [...targets.ingress.slice(0, 3), ...targets.internalSinks.slice(0, 3)];
     lines.push(`Target Boundaries (.neckbeard.json): ${combined.join(', ')}`);
+  }
+
+  const vibes = readVibesHotspots(root);
+  if (vibes.hotspots.length > 0 || vibes.incidents.length > 0) {
+    const parts = [];
+    if (vibes.hotspots.length > 0) parts.push(`PRISM hotspots: ${vibes.hotspots.slice(0, 6).join(', ')}`);
+    if (vibes.incidents.length > 0) parts.push(`active incidents: ${vibes.incidents.slice(0, 4).join(', ')}`);
+    lines.push(`VIBES (.ai-audit/): ${parts.join(' · ')}`);
   }
 
   const crewLine = formatCrewContext(root);
@@ -798,6 +984,8 @@ module.exports = {
   appendRainmakerInboxBreach,
   recordCampaign,
   verifyCampaigns,
+  readVibesHotspots,
+  syncTelemetryWorkspace,
   readCrewPeerStores,
   formatCrewContext,
   formatEdgelordContext,
