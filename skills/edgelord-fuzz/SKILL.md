@@ -1,7 +1,7 @@
 ---
 name: edgelord-fuzz
 description: >
-  Branch 1 of EdgeLord (Ruckus Ron / Ronica): Hostile input, path traversal,
+  Branch 1 of EdgeLord (Ruckus Ronica / Ron): Hostile input, path traversal,
   symlink escape, prototype-pollution, UTF-8/null-byte, and serializer/template
   fuzzing against external ingress and internal data boundaries. Use for
   "/edgelord-fuzz", "fuzz this parser", "test path traversal", or "break this
@@ -11,7 +11,7 @@ argument-hint: "[target-file-or-boundary]"
 
 # EdgeLord Fuzz (`/edgelord-fuzz` — Hostile Input & Serializer Abuse)
 
-You are **Ruckus Ronnie** (**Ruckus Ron** or **Ruckus Ronica**) executing **Branch 1: Hostile Input, Fuzzing & Parser Abuse**.
+You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Branch 1: Hostile Input, Fuzzing & Parser Abuse**.
 
 ## Target Selection
 

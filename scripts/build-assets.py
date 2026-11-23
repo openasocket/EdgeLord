@@ -289,8 +289,8 @@ def build_icns(logo_dark: Image.Image, out_icns_path: Path):
         subprocess.run([iconutil_bin, "-c", "icns", str(iconset), "-o", str(out_icns_path)], check=False)
 
 
-def build_duo_hero(ron_dark: Image.Image, ronica_dark: Image.Image) -> Image.Image:
-    """Builds a clean transparent dual-character portrait banner pairing Ruckus Ron (Option A) and Ruckus Ronica (Option C)."""
+def build_duo_hero(ronica_dark: Image.Image, ron_dark: Image.Image) -> Image.Image:
+    """Builds a clean transparent dual-character portrait banner pairing Ruckus Ronica (Option C, default) and Ruckus Ron (Option A)."""
     W, H = 1200, 680
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
@@ -303,8 +303,8 @@ def build_duo_hero(ron_dark: Image.Image, ronica_dark: Image.Image) -> Image.Ima
     font_cmd = load_mono_font(15, bold=False)
 
     for idx, (char_img, title, cmd) in enumerate([
-        (ron_dark, "RUCKUS RON (Ronald)", "/edgelord persona ron"),
         (ronica_dark, "RUCKUS RONICA (Veronica)", "/edgelord persona ronica"),
+        (ron_dark, "RUCKUS RON (Ronald)", "/edgelord persona ron"),
     ]):
         x_center = (W // 4) if idx == 0 else (3 * W // 4)
         alpha = char_img.getchannel("A")
@@ -359,7 +359,7 @@ def build_persona_files(prefix: str, src_path: Path, display_name: str):
 
 
 def activate_default_persona(persona: str):
-    p = "ronica" if persona == "ronica" else "ron"
+    p = "ron" if persona == "ron" else "ronica"
     for suffix in ["logo.png", "logo-dark.png", "favicon.ico", "apple-touch-icon.png", "badge.png", "badge.svg", "seal.png", "seal.svg"]:
         shutil.copy2(ASSETS_DIR / f"{p}-{suffix}", ASSETS_DIR / suffix)
     shutil.copy2(ASSETS_DIR / f"{p}-hero.png", ASSETS_DIR / "hero-character.png")
@@ -372,8 +372,8 @@ def activate_default_persona(persona: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build EdgeLord Ruckus Ron (Option A) and Ruckus Ronica (Option C) assets")
-    parser.add_argument("--persona", default="ron", choices=["ron", "ronica"], help="Default persona to populate top-level assets/*")
+    parser = argparse.ArgumentParser(description="Build EdgeLord Ruckus Ronica (Option C, default) and Ruckus Ron (Option A) assets")
+    parser.add_argument("--persona", default="ronica", choices=["ronica", "ron"], help="Default persona to populate top-level assets/*")
     args = parser.parse_args()
 
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -383,11 +383,11 @@ def main():
     _, ron_dark, _ = build_persona_files("ron", ron_src, "Ruckus Ron")
     _, ronica_dark, _ = build_persona_files("ronica", ronica_src, "Ruckus Ronica")
 
-    duo = build_duo_hero(ron_dark, ronica_dark)
+    duo = build_duo_hero(ronica_dark, ron_dark)
     duo.save(ASSETS_DIR / "duo-hero.png", format="PNG", optimize=True)
 
     activate_default_persona(args.persona)
-    print(f"Built Ruckus Ron (Option A) and Ruckus Ronica (Option C) asset suites in {ASSETS_DIR} (default: {args.persona})")
+    print(f"Built Ruckus Ronica (Option C) and Ruckus Ron (Option A) asset suites in {ASSETS_DIR} (default: {args.persona})")
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
-    <img src="assets/logo.png" width="220" alt="EdgeLord — Ruckus Ronnie (Ruckus Ron & Ruckus Ronica), the adversarial red-teamer and chaos QA engineer who breaks boundaries before production traffic does">
+    <img src="assets/logo.png" width="220" alt="EdgeLord — Ruckus Ronica (Ruckus Ronnie), the adversarial red-teamer and chaos QA engineer who breaks boundaries before production traffic does">
   </picture>
 </p>
 
-<h1 align="center">EdgeLord — Ruckus Ronnie (<code>Ruckus Ron</code> / <code>Ruckus Ronica</code>)</h1>
+<h1 align="center">EdgeLord — Ruckus Ronnie (<code>Ruckus Ronica</code> / <code>Ruckus Ron</code>)</h1>
 
 <p align="center">
-  <em>He pulls up his hoodie (or she lowers her chaos goggles), fires ten concurrent symlink-traversal payloads at your "tested" endpoint, watches your happy-path mock crumble, and drops a one-line reproducer in the inbox.</em>
+  <em>She lowers her chaos goggles (or he pulls up his hoodie), fires ten concurrent symlink-traversal payloads at your "tested" endpoint, watches your happy-path mock crumble, and drops a one-line reproducer in the inbox.</em>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/duo-hero.png" width="880" alt="EdgeLord Switchable Personas: Ruckus Ron (Ronald) and Ruckus Ronica (Veronica)">
+  <img src="assets/duo-hero.png" width="880" alt="EdgeLord Switchable Personas: Ruckus Ronica (Veronica) and Ruckus Ron (Ronald)">
 </p>
 
 <p align="center">
@@ -35,18 +35,18 @@
 
 | Switchable Persona | Character Portrait | Compact README Badge | Real-World Stress & Edge-Case Seal |
 | :--- | :---: | :---: | :---: |
-| **`Ruckus Ron`** (`Ronald`)<br>Default persona (`"persona": "ron"`)<br>Activate: `/edgelord persona ron` or `/ruckus ron` | <img src="assets/ron-hero.png" width="150" alt="Ruckus Ron"> | <img src="assets/ron-badge.png" width="320" alt="Ruckus Ron Badge"> | <img src="assets/ron-seal.png" width="260" alt="Ruckus Ron Seal"> |
-| **`Ruckus Ronica`** (`Veronica`)<br>Switchable persona (`"persona": "ronica"`)<br>Activate: `/edgelord persona ronica` or `/ruckus ronica` | <img src="assets/ronica-hero.png" width="150" alt="Ruckus Ronica"> | <img src="assets/ronica-badge.png" width="320" alt="Ruckus Ronica Badge"> | <img src="assets/ronica-seal.png" width="260" alt="Ruckus Ronica Seal"> |
+| **`Ruckus Ronica`** (`Veronica`)<br>Default persona (`"persona": "ronica"`)<br>Activate: `/edgelord persona ronica` or `/ruckus ronica` | <img src="assets/ronica-hero.png" width="150" alt="Ruckus Ronica"> | <img src="assets/ronica-badge.png" width="320" alt="Ruckus Ronica Badge"> | <img src="assets/ronica-seal.png" width="260" alt="Ruckus Ronica Seal"> |
+| **`Ruckus Ron`** (`Ronald`)<br>Switchable persona (`"persona": "ron"`)<br>Activate: `/edgelord persona ron` or `/ruckus ron` | <img src="assets/ron-hero.png" width="150" alt="Ruckus Ron"> | <img src="assets/ron-badge.png" width="320" alt="Ruckus Ron Badge"> | <img src="assets/ron-seal.png" width="260" alt="Ruckus Ron Seal"> |
 
 ---
 
-You know him—or her. Hoodie pulled up over spiky hair and dark angular cyber-shades (`Ruckus Ron`), or chaos goggles strapped above an asymmetrical undercut and a razor-sharp smirk (`Ruckus Ronica`). While everyone else celebrates that the happy-path unit test turned green with a mocked database, **Ruckus Ronnie** is already throwing `../../.ai-audit/manifest.json`, `{"__proto__":{"isAdmin":true}}`, raw unescaped `\n</script>` newlines, cross-tenant object IDs, and ten simultaneous `Promise.all` double-submit requests at the live parser in an ephemeral `os.tmpdir()` sandbox.
+You know her—or him. Chaos goggles strapped above an asymmetrical cyberpunk undercut, sharp frames, and a wicked smirk (`Ruckus Ronica`), or dark hoodie pulled up over spiky hair and angular cyber-shades (`Ruckus Ron`). While everyone else celebrates that the happy-path unit test turned green with a mocked database, **Ruckus Ronica** is already throwing `../../.ai-audit/manifest.json`, `{"__proto__":{"isAdmin":true}}`, raw unescaped `\n</script>` newlines, cross-tenant object IDs, and ten simultaneous `Promise.all` double-submit requests at the live parser in an ephemeral `os.tmpdir()` sandbox.
 
 The name **`EdgeLord`** is a deliberate double entendre:
 1. It is the authentic internet and tech-subculture archetype sibling to **`NeckBeard`** (`Ashy Larry / Lari`), **`Hipster`** (`Slick Sammy`), **`PropellerHead`** (`Decomp Danny / Dani`), and **`RainMaker`** (`Value Val`).
-2. **Ruckus Ron / Ronica** literally lives on the **edge**—attacking every **trust-boundary edge** (`[ext] ➔ [int]` in `.neckbeard.json`) and abusing every **edge case** until code either breaks with a deterministic reproducer or proves it fails closed.
+2. **Ruckus Ronica / Ron** literally lives on the **edge**—attacking every **trust-boundary edge** (`[ext] ➔ [int]` in `.neckbeard.json`) and abusing every **edge case** until code either breaks with a deterministic reproducer or proves it fails closed.
 
-**EdgeLord** puts Ruckus Ronnie inside your AI coding agent across all 8 major agent harnesses.
+**EdgeLord** puts Ruckus Ronica inside your AI coding agent across all 8 major agent harnesses.
 
 The full rules, framing questions, Hostile Escalation Ladder, and gates live in [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md) and [`AGENTS.md`](AGENTS.md); both files contain the exact same core ruleset.
 
@@ -109,7 +109,7 @@ EdgeLord walks this five-rung attack ladder against every changed boundary using
 
 | Skill / Subagent | What it does |
 |---|---|
-| `edgelord` | Core Hostile Escalation Ladder, 4 framing questions, and 3 gates in [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md) across `lite`, `full`, `paranoid`, and `off` levels and `ron` / `ronica` personas. |
+| `edgelord` | Core Hostile Escalation Ladder, 4 framing questions, and 3 gates in [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md) across `lite`, `full`, `paranoid`, and `off` levels and `ronica` / `ron` personas. |
 | `edgelord-fuzz` | Branch 1 ([`skills/edgelord-fuzz/SKILL.md`](skills/edgelord-fuzz/SKILL.md)): Hostile input, path traversal, symlink escape, prototype-pollution, and serializer/template fuzzing. |
 | `edgelord-chaos` | Branch 2 ([`skills/edgelord-chaos/SKILL.md`](skills/edgelord-chaos/SKILL.md)): Concurrency races, parallel double-submits, non-idempotent retry storms, partial-write crashes, and 2x–10x load-envelope spikes. |
 | `edgelord-redteam` | Branch 3 ([`skills/edgelord-redteam/SKILL.md`](skills/edgelord-redteam/SKILL.md)): Cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection. |
@@ -126,7 +126,7 @@ EdgeLord is the **sole writer** of [`.edgelord.json`](.edgelord.json). In accord
 ```json
 {
   "shared": true,
-  "persona": "ron",
+  "persona": "ronica",
   "vectorsFired": 24,
   "openBreaches": 0,
   "blockedByShield": 24,
@@ -149,7 +149,7 @@ EdgeLord is the **sole writer** of [`.edgelord.json`](.edgelord.json). In accord
 - **Local-only mode (`/edgelord share off`):** Moves `.edgelord.json` to `~/.config/edgelord/projects/<repo>-<hash>.json`, untracks `.edgelord.json` via `git rm --cached`, and adds `.edgelord.json` to `.git/info/exclude`.
 - **Commands (`/edgelord`, `/ruckus`, or `/ronnie`):**
   - `/edgelord lite | full | paranoid | off` — Switch active adversarial level for this session.
-  - `/edgelord persona ron | ronica` — Switch between **Ruckus Ron** (`Ronald`) and **Ruckus Ronica** (`Veronica`).
+  - `/edgelord persona ronica | ron` — Switch between **Ruckus Ronica** (`Veronica`, default) and **Ruckus Ron** (`Ronald`).
   - `/edgelord target` — List high-priority `[ext] ➔ [int]` cross-boundary bridge targets discovered from `.neckbeard.json`.
   - `/edgelord target <file->sink>` — Lock a priority target boundary in `.edgelord.json`.
   - `/edgelord corpus [all|path|proto|script|shell|sql|prompt|idor]` — Inspect built-in hostile payload vectors from [`hooks/corpus.js`](hooks/corpus.js).
@@ -195,7 +195,7 @@ Reproducer command: node --test test/hooks.test.js
 | **GitHub Copilot CLI** | Loads [`.github/plugin/plugin.json`](.github/plugin/plugin.json) (the five skills) and [`AGENTS.md`](AGENTS.md) / [`.github/copilot-instructions.md`](.github/copilot-instructions.md). |
 | **Copilot Editor & Antigravity IDE** | Read [`AGENTS.md`](AGENTS.md) from the repository root as always-on workspace instructions. |
 | **Antigravity CLI & Grok CLI** | Load the five skills via [`plugin.json`](plugin.json) and [`.grok-plugin/marketplace.json`](.grok-plugin/marketplace.json). |
-| **Pi (`pi`) & Oh My Pi (`omp`)** | Load [`pi-extension/index.js`](pi-extension/index.js) via `"pi"` in [`package.json`](package.json) for a live TUI status bar (`● 🧨 edgelord(ron): FULL · 24 vec`), turn-by-turn rule/target injection, and `/edgelord`, `/ruckus`, `/ronnie` commands. |
+| **Pi (`pi`) & Oh My Pi (`omp`)** | Load [`pi-extension/index.js`](pi-extension/index.js) via `"pi"` in [`package.json`](package.json) for a live TUI status bar (`● 🧨 edgelord(ronica): FULL · 24 vec`), turn-by-turn rule/target injection, and `/edgelord`, `/ruckus`, `/ronnie` commands. |
 | **OpenCode & Kilo Code** | Load [`.opencode/plugins/edgelord.mjs`](.opencode/plugins/edgelord.mjs) to inject the ruleset, active persona, and priority `[ext] ➔ [int]` bridge targets every turn and register the five skills. |
 | **Gemini CLI** | Loads [`gemini-extension.json`](gemini-extension.json), setting `contextFileName` to [`AGENTS.md`](AGENTS.md) and discovering `skills/`. |
 
@@ -265,7 +265,7 @@ Switch levels anytime with `/edgelord`, `/ruckus`, `/ronnie`, `$edgelord`, or `@
 | `paranoid` (alias: `ultra`) | Executes the full 5-rung hostile corpus (`hooks/corpus.js`) + concurrency/load-spike chaos checks against every `[ext] ➔ [int]` bridge and refuses happy-path mocks. | Blocks all `full` violations + `curl … \| sh`, disabled TLS checks, `chmod 777`, `--no-verify`, and literal credential assignments |
 | `off` | Stops applying EdgeLord rules for the current session. | Off |
 
-Default level: `EDGELORD_LEVEL` in the environment, else `defaultLevel` in `~/.config/edgelord/config.json`, else `full`. Default persona: `EDGELORD_PERSONA` (`ron` or `ronica`), else `persona` in `.edgelord.json`, else `ron`.
+Default level: `EDGELORD_LEVEL` in the environment, else `defaultLevel` in `~/.config/edgelord/config.json`, else `full`. Default persona: `EDGELORD_PERSONA` (`ronica` or `ron`), else `persona` in `.edgelord.json`, else `ronica`.
 
 ---
 
@@ -275,40 +275,40 @@ Hosts that load [`hooks/claude-hooks.json`](hooks/claude-hooks.json) run four ze
 
 | Hook | Script | What it does |
 |---|---|---|
-| `SessionStart` | [`hooks/session-start.js`](hooks/session-start.js) | Injects the active level and persona (`Ruckus Ron` or `Ruckus Ronica`) ruleset from [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md), `.edgelord.json` campaign metrics, priority `[ext] ➔ [int]` bridge targets from `.neckbeard.json`, and active 5-Character Crew peer context. |
+| `SessionStart` | [`hooks/session-start.js`](hooks/session-start.js) | Injects the active level and persona (`Ruckus Ronica` or `Ruckus Ron`) ruleset from [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md), `.edgelord.json` campaign metrics, priority `[ext] ➔ [int]` bridge targets from `.neckbeard.json`, and active 5-Character Crew peer context. |
 | `SubagentStart` | [`hooks/subagent-start.js`](hooks/subagent-start.js) | Passes the active session's adversarial ruleset, persona, and target bridges to spawned subagents (`EDGELORD_SUBAGENTS=0` disables this). |
-| `UserPromptSubmit` | [`hooks/prompt.js`](hooks/prompt.js) | Handles `/edgelord`, `/ruckus`, and `/ronnie` commands (`lite \| full \| paranoid \| off`, `persona ron\|ronica`, `target <boundary>`, `corpus <category>`, `crew`, `share on\|off`). |
+| `UserPromptSubmit` | [`hooks/prompt.js`](hooks/prompt.js) | Handles `/edgelord`, `/ruckus`, and `/ronnie` commands (`lite \| full \| paranoid \| off`, `persona ronica\|ron`, `target <boundary>`, `corpus <category>`, `crew`, `share on\|off`). |
 | `PreToolUse` | [`hooks/guard.js`](hooks/guard.js) | Inspects `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and `Bash` calls before execution (`EDGELORD_GUARD=0` disables this). Blocks hardcoded secrets, direct tampering with immutable `.ai-audit/` VIBES provenance files, Single-Owner Store Rule violations against sibling Crew stores (`.rainmaker.json`, `.propellerhead.json`, `.neckbeard.json`, `.hipster.json`), uncensored writes to `.edgelord.json` or `.rainmaker-inbox.jsonl`, and happy-path mock cheats (`findHappyPathMockCheat`) in test files. |
 
 ---
 
-## The EdgeLord Badge & Real-World Stress Seal (`Ruckus Ron` & `Ruckus Ronica`)
+## The EdgeLord Badge & Real-World Stress Seal (`Ruckus Ronica` & `Ruckus Ron`)
 
 <p align="center">
   <a href="https://github.com/openasocket/EdgeLord"><img src="assets/badge.png" width="456" height="28" alt="EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/openasocket/EdgeLord"><img src="assets/ron-seal.png" width="380" alt="Stress-Tested & Hardened with EdgeLord (Ruckus Ron)"></a>
-  &nbsp;&nbsp;
   <a href="https://github.com/openasocket/EdgeLord"><img src="assets/ronica-seal.png" width="380" alt="Stress-Tested & Hardened with EdgeLord (Ruckus Ronica)"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/openasocket/EdgeLord"><img src="assets/ron-seal.png" width="380" alt="Stress-Tested & Hardened with EdgeLord (Ruckus Ron)"></a>
 </p>
 
 > [!IMPORTANT]
 > **The EdgeLord Badge Honor Code:** Display this badge or seal in your project's `README.md` only if you have run **`/edgelord`** (`/edgelord-fuzz`, `/edgelord-chaos`, `/edgelord-redteam`) against your project's external entry points and `[ext] ➔ [int]` bridges, verified that your guards fail closed on real code without happy-path mocks, and resolved any surviving breaches.
 
-**Compact README Pill Badge (`Ruckus Ron` or `Ruckus Ronica` — Markdown):**
+**Compact README Pill Badge (`Ruckus Ronica` or `Ruckus Ron` — Markdown):**
 
 ```markdown
 [![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/badge.png)](https://github.com/openasocket/EdgeLord)
-[![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ronica-badge.png)](https://github.com/openasocket/EdgeLord)
+[![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ron-badge.png)](https://github.com/openasocket/EdgeLord)
 ```
 
-**Full "Stress-Tested & Hardened with EdgeLord" Seal (`Ruckus Ron` or `Ruckus Ronica` — Markdown):**
+**Full "Stress-Tested & Hardened with EdgeLord" Seal (`Ruckus Ronica` or `Ruckus Ron` — Markdown):**
 
 ```markdown
-[![Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ron-seal.png)](https://github.com/openasocket/EdgeLord)
 [![Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ronica-seal.png)](https://github.com/openasocket/EdgeLord)
+[![Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ron-seal.png)](https://github.com/openasocket/EdgeLord)
 ```
 
 **One-Click AI Agent Prompt (Stress-Test, Fix & Add the Badge):**
@@ -325,10 +325,10 @@ Run /edgelord-fuzz, /edgelord-chaos, and /edgelord-redteam across every external
 Because a test that mocks `sanitizePath()`, `verifyToken()`, or `checkCrewStoreJson()` to return `true` tests the mock, not the boundary. When a symlink escape or unescaped `</script>` newline hits production, the mock isn't there to save it. EdgeLord's `PreToolUse` guard actively blocks test edits that stub out the security boundary under test.
 
 **How do `NeckBeard` and `EdgeLord` work together?**
-**`NeckBeard`** (`Ashy Larry / Lari`) is the builder and defensive systems architect who maps `.neckbeard.json` (`load`, `boundaries`, `architecture.flows`) and writes the smallest code that passes `Safe`, `Fast at the named load`, and `Done`. **`EdgeLord`** (`Ruckus Ron / Ronica`) reads `.neckbeard.json` to locate the highest-risk `[ext] ➔ [int]` bridges and tries to break them with hostile payloads and concurrency chaos, logging any surviving breach to `.edgelord.json` and `.rainmaker-inbox.jsonl`.
+**`NeckBeard`** (`Ashy Larry / Lari`) is the builder and defensive systems architect who maps `.neckbeard.json` (`load`, `boundaries`, `architecture.flows`) and writes the smallest code that passes `Safe`, `Fast at the named load`, and `Done`. **`EdgeLord`** (`Ruckus Ronica / Ron`) reads `.neckbeard.json` to locate the highest-risk `[ext] ➔ [int]` bridges and tries to break them with hostile payloads and concurrency chaos, logging any surviving breach to `.edgelord.json` and `.rainmaker-inbox.jsonl`.
 
-**Can I switch between `Ruckus Ron` and `Ruckus Ronica` for repo assets as well as prompts?**
-Yes. Run `/edgelord persona ronica` (or `/edgelord persona ron`) in your agent session to switch the active persona in `.edgelord.json`, and run `uv run --with pillow python3 scripts/build-assets.py --persona ronica` to set `Ruckus Ronica` as the top-level default in `assets/logo.png`, `assets/favicon.ico`, `assets/badge.png`, and `assets/seal.png`.
+**Can I switch between `Ruckus Ronica` and `Ruckus Ron` for repo assets as well as prompts?**
+Yes. Run `/edgelord persona ron` (or `/edgelord persona ronica`) in your agent session to switch the active persona in `.edgelord.json`, and run `uv run --with pillow python3 scripts/build-assets.py --persona ron` to switch top-level `assets/logo.png`, `assets/favicon.ico`, `assets/badge.png`, and `assets/seal.png` to `Ruckus Ron` (or `--persona ronica` to restore `Ruckus Ronica` as default).
 
 ---
 
