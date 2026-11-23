@@ -23,6 +23,35 @@ const ALLOWED_SINKS = new Set([
 ]);
 const ALLOWED_OUTCOMES = new Set(['blocked', 'breach', 'verified', 'bulletproof']);
 
+const FALLBACK_SKIP_DIRS = new Set([
+  'node_modules', '.git', 'test', 'tests', 'dist', 'build', 'coverage',
+  '.ai-audit', '.maestro', '.claude-plugin', '.codex-plugin', '.grok-plugin',
+  '.github', '.opencode', 'assets', 'vendor', '__pycache__', '.venv', 'target',
+]);
+const SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|php|java|kt|cs|sh)$/i;
+const TEST_FILE_RE = /(?:\.(?:test|spec|min)\.[a-z0-9]+$|^(?:test|tests)\/)/i;
+
+const EXTERNAL_INGRESS_DETECTORS = [
+  ['http-in', /\b(?:app|router)\.(?:get|post|put|patch|delete|use|all)\s*\(|\bcreateServer\s*\(|\bhttp\.Server\b|\bexpress\s*\(|\bfastify\b|\breq\.(?:body|query|params|headers)\b|\b(?:@app\.route|@router\.(?:get|post|put|delete)|http\.HandleFunc)\b/],
+  ['cli-in', /\bprocess\.(?:argv|stdin)\b|\breadline\b|\bparseArgs\b|\bcommander\b|\byargs\b|\bos\.Args\b|\bsys\.argv\b|\bargparse\b|\bflag\.Parse\b|\breadInput\s*\(/],
+  ['webhook-in', /\bwebhook\b|\bx-hub-signature|\bstripe-signature\b|\bslack-signature\b|\bverifyWebhook\b/i],
+];
+
+const EXTERNAL_EGRESS_DETECTORS = [
+  ['http-out', /\bfetch\s*\(|\baxios\b|\bhttps?\.request\s*\(|\bgot\s*\(|\brequests\.(?:get|post|put|delete)\b|\bhttp\.Get\b|\burllib\.request\b|\bWebSocket\b/],
+];
+
+const INTERNAL_SINK_DETECTORS = [
+  ['auth', /\b(?:verifyToken|authorize\w*|authenticate\w*|jwt|bcrypt|argon2|passport|session|cookie|bearer|permission|rbac|acl|checkAuth)\b/i],
+  ['sql', /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b|\b(?:prisma|knex|sequelize|typeorm|drizzle|pg|mysql2?|sqlite3?|better-sqlite3)\b|\.(?:query|execute)\s*\(/i],
+  ['fs', /\b(?:node:)?fs\b|\b(?:readFileSync|writeFileSync|appendFileSync|unlinkSync|rmSync|mkdirSync|readdirSync|realpathSync|createReadStream|createWriteStream|openSync|renameSync)\b|\bos\.(?:Open|Create|ReadFile|WriteFile|Remove)\b/],
+  ['serde', /\bJSON\.(?:parse|stringify)\b|\b(?:yaml|toml)\.(?:parse|load|safeLoad|dump)\b|\bpickle\.loads?\b|\bxml2js\b|\bprotobuf\b|\bmsgpack\b/],
+  ['proc', /\bchild_process\b|\b(?:execSync|execFileSync|spawnSync|spawn|exec|execFile|fork)\s*\(|\bsubprocess\.(?:run|Popen|call)\b|\bos\/exec\b|\bexec\.Command\b/],
+  ['crypto', /\b(?:node:)?crypto\b|\b(?:createHash|createHmac|createCipheriv|createDecipheriv|randomBytes|scrypt|pbkdf2|timingSafeEqual|subtle\.digest)\b/],
+  ['env', /\bprocess\.env\b|\bos\.environ\b|\bos\.Getenv\b|\bdotenv\b/],
+  ['ai', /\b(?:openai|anthropic|gemini|bedrock|ollama|langchain|llm)\b|\b(?:chat\.completions|messages\.create|generateContent|invoke_subagent|additionalContext|hookSpecificOutput|systemPrompt)\b/i],
+];
+
 // Universal censorship pattern: blocks URLs/URIs, IPv4, IPv6, UNC paths, emails, internal hostnames, absolute local paths, and real tokens.
 const SENSITIVE_TEXT = /(?:(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?):\/\/\S+|\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]{0,15}\]|(?:[0-9a-fA-F]{1,4}:){1,7}:[0-9a-fA-F:.]{0,24}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F:.]{1,24}|\b(?:fe80|2001:0?db8|fc00|fd[0-9a-fA-F]{2}):[0-9a-fA-F:.]+|\b(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\b|\\\\(?:\\\\)?[A-Za-z0-9_.-]+(?:\\+[A-Za-z0-9_.$+-]+)+|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b[\w-]+\.(?:internal|corp|local|lan|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b|\/(?:Users|home|private|var\/folders)\/\S+|[A-Za-z]:\\\S+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,})\b)/gi;
 
@@ -225,7 +254,117 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
   return merged;
 }
 
+function listCandidateSourceFiles(root, maxFiles = 250) {
+  const shouldKeepRelPath = (rel) => {
+    const norm = path.posix.normalize(String(rel || '').replace(/\\/g, '/').trim());
+    if (!norm || norm === '.' || norm.startsWith('/') || norm.startsWith('..')) return false;
+    const parts = norm.split('/');
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (FALLBACK_SKIP_DIRS.has(parts[i]) || parts[i].startsWith('.')) return false;
+    }
+    const base = parts[parts.length - 1];
+    if (!SOURCE_EXT_RE.test(base) || TEST_FILE_RE.test(norm)) return false;
+    return true;
+  };
+
+  try {
+    if (fs.existsSync(path.join(root, '.git'))) {
+      const out = execFileSync('git', ['ls-files'], {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+      });
+      const gitFiles = out
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(shouldKeepRelPath)
+        .slice(0, maxFiles);
+      if (gitFiles.length > 0) return gitFiles;
+    }
+  } catch { /* fall back to bounded directory walk */ }
+
+  const collected = [];
+  const walk = (dirRel, depth) => {
+    if (depth > 5 || collected.length >= maxFiles) return;
+    const absDir = dirRel ? path.join(root, dirRel) : root;
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (collected.length >= maxFiles) break;
+      if (ent.isSymbolicLink()) continue;
+      const rel = dirRel ? `${dirRel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (FALLBACK_SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
+        walk(rel, depth + 1);
+      } else if (ent.isFile() && shouldKeepRelPath(rel)) {
+        collected.push(rel);
+      }
+    }
+  };
+  walk('', 0);
+  return collected;
+}
+
+// Standalone zero-dependency regex scanner over tracked source files when .neckbeard.json is absent or has empty boundaries.
+function scanFallbackBridgeTargets(root = process.cwd()) {
+  const result = {
+    bridges: [],
+    ingress: [],
+    internalSinks: [],
+  };
+  if (!root || !fs.existsSync(root)) return result;
+  const files = listCandidateSourceFiles(root);
+  for (const rel of files) {
+    const abs = path.join(root, rel);
+    let content = '';
+    try {
+      const st = fs.lstatSync(abs);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      content = fs.readFileSync(abs, 'utf8').slice(0, 32768);
+    } catch {
+      continue;
+    }
+    if (!content) continue;
+
+    const ingressSinks = [];
+    for (const [sink, re] of EXTERNAL_INGRESS_DETECTORS) {
+      if (re.test(content)) ingressSinks.push(sink);
+    }
+    const egressSinks = [];
+    for (const [sink, re] of EXTERNAL_EGRESS_DETECTORS) {
+      if (re.test(content)) egressSinks.push(sink);
+    }
+    const intSinks = [];
+    for (const [sink, re] of INTERNAL_SINK_DETECTORS) {
+      if (re.test(content)) intSinks.push(sink);
+    }
+
+    const extSinks = [...ingressSinks, ...egressSinks];
+    if (ingressSinks.length > 0) {
+      const clean = sanitizeBoundaryTarget(`${rel}->${ingressSinks.join(',')}`);
+      if (clean && !result.ingress.includes(clean)) result.ingress.push(clean);
+    }
+    if (intSinks.length > 0) {
+      const clean = sanitizeBoundaryTarget(`${rel}->${intSinks.join(',')}`);
+      if (clean && !result.internalSinks.includes(clean)) result.internalSinks.push(clean);
+    }
+    if (extSinks.length > 0 && intSinks.length > 0) {
+      const combined = [...new Set([...extSinks, ...intSinks])].join(',');
+      const clean = sanitizeBoundaryTarget(`${rel}->${combined}`);
+      if (clean && !result.bridges.includes(clean)) result.bridges.push(clean);
+    }
+  }
+  return result;
+}
+
 // Reads .neckbeard.json boundaries & architecture to automatically select high-priority [ext] -> [int] Cross-Boundary Bridge targets.
+// Falls back to scanFallbackBridgeTargets(root) when .neckbeard.json is missing or has empty boundaries.
 function selectBridgeTargets(root = process.cwd()) {
   const nbPath = path.join(root, '.neckbeard.json');
   const result = {
@@ -235,50 +374,58 @@ function selectBridgeTargets(root = process.cwd()) {
     internalSinks: [],
     flows: [],
   };
-  if (!fs.existsSync(nbPath)) return result;
-  try {
-    const nb = JSON.parse(fs.readFileSync(nbPath, 'utf8'));
-    if (nb && typeof nb.load === 'string') result.load = sanitizeText(nb.load, 120);
-    const ext = (nb && nb.boundaries && nb.boundaries.external) || {};
-    const int = (nb && nb.boundaries && nb.boundaries.internal) || {};
+  if (fs.existsSync(nbPath)) {
+    try {
+      const nb = JSON.parse(fs.readFileSync(nbPath, 'utf8'));
+      if (nb && typeof nb.load === 'string') result.load = sanitizeText(nb.load, 120);
+      const ext = (nb && nb.boundaries && nb.boundaries.external) || {};
+      const int = (nb && nb.boundaries && nb.boundaries.internal) || {};
 
-    const extFiles = new Map();
-    for (const group of ['ingress', 'egress', 'supply']) {
-      for (const entry of ext[group] || []) {
-        const clean = sanitizeBoundaryTarget(entry);
-        if (!clean) continue;
-        if (group === 'ingress' && !result.ingress.includes(clean)) result.ingress.push(clean);
-        const [file, sinks] = clean.split('->');
-        if (!extFiles.has(file)) extFiles.set(file, new Set());
-        for (const s of (sinks || '').split(',').filter(Boolean)) extFiles.get(file).add(s);
+      const extFiles = new Map();
+      for (const group of ['ingress', 'egress', 'supply']) {
+        for (const entry of ext[group] || []) {
+          const clean = sanitizeBoundaryTarget(entry);
+          if (!clean) continue;
+          if (group === 'ingress' && !result.ingress.includes(clean)) result.ingress.push(clean);
+          const [file, sinks] = clean.split('->');
+          if (!extFiles.has(file)) extFiles.set(file, new Set());
+          for (const s of (sinks || '').split(',').filter(Boolean)) extFiles.get(file).add(s);
+        }
       }
-    }
 
-    const intFiles = new Map();
-    for (const group of ['auth', 'data', 'exec', 'ai']) {
-      for (const entry of int[group] || []) {
-        const clean = sanitizeBoundaryTarget(entry);
-        if (!clean) continue;
-        if (!result.internalSinks.includes(clean)) result.internalSinks.push(clean);
-        const [file, sinks] = clean.split('->');
-        if (!intFiles.has(file)) intFiles.set(file, new Set());
-        for (const s of (sinks || '').split(',').filter(Boolean)) intFiles.get(file).add(s);
+      const intFiles = new Map();
+      for (const group of ['auth', 'data', 'exec', 'ai']) {
+        for (const entry of int[group] || []) {
+          const clean = sanitizeBoundaryTarget(entry);
+          if (!clean) continue;
+          if (!result.internalSinks.includes(clean)) result.internalSinks.push(clean);
+          const [file, sinks] = clean.split('->');
+          if (!intFiles.has(file)) intFiles.set(file, new Set());
+          for (const s of (sinks || '').split(',').filter(Boolean)) intFiles.get(file).add(s);
+        }
       }
-    }
 
-    // Any file present in both external and internal boundaries is a high-priority [ext] -> [int] bridge.
-    for (const [file, extSinks] of extFiles.entries()) {
-      if (intFiles.has(file)) {
-        const intSinks = intFiles.get(file);
-        const combined = [...new Set([...extSinks, ...intSinks])].join(',');
-        result.bridges.push(`${file}->${combined}`);
+      // Any file present in both external and internal boundaries is a high-priority [ext] -> [int] bridge.
+      for (const [file, extSinks] of extFiles.entries()) {
+        if (intFiles.has(file)) {
+          const intSinks = intFiles.get(file);
+          const combined = [...new Set([...extSinks, ...intSinks])].join(',');
+          result.bridges.push(`${file}->${combined}`);
+        }
       }
-    }
 
-    if (nb && nb.architecture && Array.isArray(nb.architecture.flows)) {
-      result.flows = nb.architecture.flows.map((f) => sanitizeText(String(f), 64)).filter(Boolean).slice(0, 12);
-    }
-  } catch { /* ignore malformed .neckbeard.json */ }
+      if (nb && nb.architecture && Array.isArray(nb.architecture.flows)) {
+        result.flows = nb.architecture.flows.map((f) => sanitizeText(String(f), 64)).filter(Boolean).slice(0, 12);
+      }
+    } catch { /* ignore malformed .neckbeard.json */ }
+  }
+
+  if (result.bridges.length === 0 && result.ingress.length === 0 && result.internalSinks.length === 0) {
+    const fallback = scanFallbackBridgeTargets(root);
+    result.bridges = fallback.bridges;
+    result.ingress = fallback.ingress;
+    result.internalSinks = fallback.internalSinks;
+  }
   return result;
 }
 
@@ -445,6 +592,7 @@ module.exports = {
   sharedProjectFile,
   readEdgelordConfig,
   writeEdgelordConfig,
+  scanFallbackBridgeTargets,
   selectBridgeTargets,
   appendRainmakerInboxBreach,
   recordCampaign,
