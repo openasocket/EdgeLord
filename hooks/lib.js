@@ -15,8 +15,8 @@ const {
 
 const LEVELS = ['lite', 'full', 'paranoid'];
 const DEFAULT_LEVEL = 'full';
-const PERSONAS = ['ron', 'ronica'];
-const DEFAULT_PERSONA = 'ron';
+const PERSONAS = ['ronica', 'ron'];
+const DEFAULT_PERSONA = 'ronica';
 
 function normalizeLevel(value) {
   const v = String(value || '').trim().toLowerCase();
@@ -32,7 +32,7 @@ function normalizePersona(value) {
 }
 
 function personaDisplayName(persona) {
-  return normalizePersona(persona) === 'ronica' ? 'Ruckus Ronica' : 'Ruckus Ron';
+  return normalizePersona(persona) === 'ron' ? 'Ruckus Ron' : 'Ruckus Ronica';
 }
 
 function configBase(env = process.env) {

@@ -2,7 +2,7 @@
 
 ## 1. Goal & Scope
 
-Build **`EdgeLord`** (`openasocket/EdgeLord`), a 100% standalone, zero-dependency, 8-harness AI agent plugin framework starring **`Ruckus Ronnie`** (**Ruckus Ron / Ronald** $\leftrightarrow$ **Ruckus Ronica / Veronica**).
+Build **`EdgeLord`** (`openasocket/EdgeLord`), a 100% standalone, zero-dependency, 8-harness AI agent plugin framework starring **`Ruckus Ronnie`** (**Ruckus Ronica / Veronica** $\leftrightarrow$ **Ruckus Ron / Ronald**).
 
 `EdgeLord` shares the 8-harness portability architecture of `NeckBeard` (`Claude Code`, `OpenAI Codex`, `GitHub Copilot CLI`, `Grok CLI`, `Antigravity CLI`, `Gemini CLI`, `Pi / Oh My Pi`, `OpenCode / Kilo Code`) while owning **Adversarial Input Fuzzing, Concurrency & Load-Spike Chaos Testing, and Trust-Boundary / Prompt-Injection Red-Teaming**.
 
@@ -66,7 +66,7 @@ EdgeLord/
 ### 3.1 Single-Owner Red-Team & Chaos Store (`.edgelord.json`)
 - **`hooks/campaign.js` & `hooks/corpus.js`:**
   - Manages `.edgelord.json` (shared in Git by default; `/edgelord share off` moves it to `~/.config/edgelord/projects/<repo>-<hash>.json`).
-  - Supports `"persona": "ron" | "ronica"` (toggled via `/edgelord persona ron|ronica` or `/ruckus persona ronica`).
+  - Supports `"persona": "ronica" | "ron"` (default `"ronica"`, toggled via `/edgelord persona ron|ronica` or `/ruckus persona ron`).
   - Reads `.neckbeard.json` `boundaries` to automatically identify high-priority **Cross-Boundary Bridge Targets (`[ext] ➔ [int]`)** (files that appear in both `boundaries.external` and `boundaries.internal`).
   - Provides deterministic hostile payload generators in `hooks/corpus.js` (`PATH_TRAVERSAL_VECTORS`, `PROTO_POLLUTION_VECTORS`, `SCRIPT_BREAKOUT_VECTORS`, `SHELL_METACHAR_VECTORS`, `PROMPT_INJECTION_VECTORS`) for automated boundary testing inside ephemeral `os.tmpdir()` sandboxes.
   - Logs any surviving breach (`outcome: "breach"`) to `.edgelord.json` and appends a `"kind": "redteam-breach"` proposal to `.rainmaker-inbox.jsonl`.

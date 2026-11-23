@@ -14,6 +14,7 @@ const {
   normalizeLevel,
   normalizePersona,
   personaDisplayName,
+  DEFAULT_PERSONA,
   emitContext,
   rules,
 } = require('./lib');
@@ -82,8 +83,8 @@ function handleSubcommand(cmd, cwd) {
   if (cmd.action === 'persona') {
     const cfg = readEdgelordConfig(cwd);
     if (!cmd.value) {
-      const cur = (cfg && cfg.persona) || 'ron';
-      return `EDGELORD active persona: ${personaDisplayName(cur)} (${cur}). Switch with /edgelord persona ron|ronica. Confirm in one short line.`;
+      const cur = (cfg && cfg.persona) || DEFAULT_PERSONA;
+      return `EDGELORD active persona: ${personaDisplayName(cur)} (${cur}). Switch with /edgelord persona ronica|ron. Confirm in one short line.`;
     }
     const saved = writeEdgelordConfig(cwd, { persona: cmd.value });
     return `EDGELORD persona switched to ${personaDisplayName(saved.persona)} (${saved.persona}). Confirm in one short line.\n\n${formatEdgelordContext(cwd)}`;
@@ -147,7 +148,7 @@ async function main() {
   const cwd = input.cwd || process.cwd();
   const current = readLevel(id);
   const cfg = readEdgelordConfig(cwd);
-  const persona = (cfg && cfg.persona) || 'ron';
+  const persona = (cfg && cfg.persona) || DEFAULT_PERSONA;
 
   if (typeof cmd === 'object' && cmd.action) {
     emitContext('UserPromptSubmit', handleSubcommand(cmd, cwd));

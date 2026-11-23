@@ -20,6 +20,10 @@ function readJson(rel) {
   return JSON.parse(readText(rel));
 }
 
+function readFileBuf(rel) {
+  return fs.readFileSync(p(rel));
+}
+
 test('8-harness manifest parity and hook split', () => {
   assert.strictEqual(fs.existsSync(p('hooks/hooks.json')), false);
   assert.strictEqual(fs.existsSync(p('hooks/claude-hooks.json')), true);
@@ -153,6 +157,10 @@ test('shared pitch across all 8-harness manifests and zero local paths', () => {
   ]) {
     assert.ok(readme.includes(requiredSnippet), `README.md missing: ${requiredSnippet}`);
   }
+
+  const logoPng = readFileBuf('assets/logo.png');
+  const ronicaLogoPng = readFileBuf('assets/ronica-logo.png');
+  assert.strictEqual(Buffer.compare(logoPng, ronicaLogoPng), 0, 'assets/logo.png must default to Ruckus Ronica');
 
   const trackedFiles = [
     'AGENTS.md',

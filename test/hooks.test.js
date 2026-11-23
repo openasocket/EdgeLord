@@ -10,6 +10,7 @@ const {
   normalizeLevel,
   normalizePersona,
   personaDisplayName,
+  DEFAULT_PERSONA,
   readLevel,
   writeLevel,
   recordGuardBlock,
@@ -67,9 +68,13 @@ test('persona and level normalization', () => {
   assert.strictEqual(normalizePersona('Veronica'), 'ronica');
   assert.strictEqual(normalizePersona('other'), null);
 
+  assert.strictEqual(DEFAULT_PERSONA, 'ronica');
+  assert.strictEqual(personaDisplayName(), 'Ruckus Ronica');
   assert.strictEqual(personaDisplayName('ron'), 'Ruckus Ron');
   assert.strictEqual(personaDisplayName('ronica'), 'Ruckus Ronica');
+  assert.ok(rules('full').includes('EDGELORD MODE ACTIVE (Ruckus Ronica), level: full.'));
   assert.ok(rules('paranoid', 'ronica').includes('EDGELORD MODE ACTIVE (Ruckus Ronica), level: paranoid.'));
+  assert.ok(rules('paranoid', 'ron').includes('EDGELORD MODE ACTIVE (Ruckus Ron), level: paranoid.'));
 });
 
 test('per-session level isolation', () => {
