@@ -4,7 +4,7 @@
 // and active 5-Character Crew peer summary.
 
 const { readInput, readLevel, writeLevel, defaultPersona, emitContext, rules } = require('./lib');
-const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
+const { readEdgelordConfig, syncTelemetryWorkspace, formatEdgelordContext } = require('./campaign');
 
 (async () => {
   const input = await readInput();
@@ -13,6 +13,7 @@ const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
   if (level === 'off') return;
 
   const cwd = input.cwd || process.cwd();
+  try { syncTelemetryWorkspace(cwd); } catch { /* best-effort */ }
   const cfg = readEdgelordConfig(cwd);
   const persona = (cfg && cfg.persona) || defaultPersona();
   let text = rules(level, persona);
