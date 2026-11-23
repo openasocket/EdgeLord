@@ -12,6 +12,8 @@ const {
   personaDisplayName,
   readLevel,
   writeLevel,
+  recordGuardBlock,
+  readGuardStats,
   rules,
 } = require('../hooks/lib');
 const {
@@ -36,7 +38,7 @@ const {
   formatCrewContext,
   formatEdgelordContext,
 } = require('../hooks/campaign');
-const { check, findVibesTamper, findHappyPathMockCheat } = require('../hooks/guard');
+const { check, findVibesTamper, findCrewStoreTamper, findHappyPathMockCheat } = require('../hooks/guard');
 const { parseCommand, handleSubcommand } = require('../hooks/prompt');
 
 function makeTmpDir() {
@@ -134,6 +136,43 @@ test('strict censorship of .edgelord.json and .rainmaker-inbox.jsonl', () => {
     checkCrewStoreJson('{"id":"el-1","summary":"leak at https://api.example.com"}\n', '.rainmaker-inbox.jsonl'),
     /contains a URL/
   );
+
+  // Phase 1 hardening: IPv6 literals, database/service URIs, and Windows UNC paths
+  for (const sensitiveFixture of [
+    '[::1]',
+    'fe80::1',
+    '::ffff:169.254.169.254',
+    '2001:db8::8a2e:370:7334',
+    'postgres://user:pass@db/prod',
+    'redis://cache:6379',
+    '\\\\corp-fs\\secrets\\key.pem',
+  ]) {
+    assert.match(
+      checkEdgelordJson(JSON.stringify({ activeTarget: sensitiveFixture })),
+      /sensitive value or absolute path\/URL/,
+      `checkEdgelordJson should block ${sensitiveFixture}`
+    );
+  }
+
+  const sanitizedExtended = sanitizeEdgelordConfig({
+    shared: true,
+    persona: 'ron',
+    campaigns: [
+      {
+        id: 'RT-100',
+        targetBoundary: 'hooks/campaign.js->serde',
+        vector: 'Probed [::1], fe80::1, postgres://user:pass@db/prod, redis://cache:6379, and \\\\corp-fs\\secrets\\key.pem',
+        outcome: 'blocked',
+        reproducer: 'node --test test/hooks.test.js',
+      },
+    ],
+  });
+  const redactedVec = sanitizedExtended.campaigns[0].vector;
+  assert.ok(!redactedVec.includes('[::1]'));
+  assert.ok(!redactedVec.includes('fe80::1'));
+  assert.ok(!redactedVec.includes('postgres://'));
+  assert.ok(!redactedVec.includes('redis://'));
+  assert.ok(!redactedVec.includes('corp-fs'));
 });
 
 test('selectBridgeTargets identifies [ext]->[int] cross-boundary bridges from .neckbeard.json', () => {
@@ -306,6 +345,89 @@ test('PreToolUse guard blocks secrets, VIBES tampering, single-owner violations,
   const awsKey = 'AKIA' + 'IOSFODNN7REALKEY';
   const secretBlock = check('Write', { file_path: 'src/config.js', content: `const k = "${awsKey}";` }, 'full');
   assert.match(secretBlock, /AWS access key/);
+
+  // 6. Phase 1 hardening: Bash redirects/mutations and NotebookEdit against sibling Crew stores blocked
+  assert.ok(findCrewStoreTamper('Bash', { command: "echo '{}' > .rainmaker.json" }));
+  assert.ok(findCrewStoreTamper('Bash', { command: "sed -i 's/a/b/' .neckbeard.json" }));
+  assert.ok(findCrewStoreTamper('NotebookEdit', { notebook_path: '.propellerhead.json', new_source: '{}' }));
+  assert.match(
+    check('Bash', { command: "echo '{}' > .rainmaker.json" }, 'full'),
+    /Single-Owner Store Rule violation/
+  );
+  assert.match(
+    check('Bash', { command: "sed -i 's/a/b/' .neckbeard.json" }, 'full'),
+    /Single-Owner Store Rule violation/
+  );
+  assert.match(
+    check('NotebookEdit', { notebook_path: '.hipster.json', new_source: '{"shared":true}' }, 'full'),
+    /Single-Owner Store Rule violation/
+  );
+
+  // 7. Phase 1 hardening: Bash redirects to .edgelord.json and .rainmaker-inbox.jsonl are censored
+  assert.match(
+    check('Bash', { command: 'echo \'{"activeTarget":"postgres://user:pass@db/prod"}\' > .edgelord.json' }, 'full'),
+    /sensitive value or absolute path\/URL/
+  );
+  assert.match(
+    check('Bash', { command: 'echo \'{"id":"el-1","summary":"redis://cache:6379"}\' >> .rainmaker-inbox.jsonl' }, 'full'),
+    /contains a URL/
+  );
+
+  // 8. Phase 1 hardening: Expanded No-Happy-Path-Mocks detection (.mockImplementation, Object.defineProperty, direct property reassignment)
+  const multiLineMockImpl = "vi.spyOn(guard, 'check')\n  .mockImplementation(() => null);";
+  const definePropCheat = "Object.defineProperty(guard, 'verifyToken', { value: () => true });";
+  const directReassignCheat = 'guard.check = () => null;';
+  assert.ok(findHappyPathMockCheat(multiLineMockImpl, 'test/hooks.test.js'));
+  assert.ok(findHappyPathMockCheat(definePropCheat, 'tests/auth.spec.js'));
+  assert.ok(findHappyPathMockCheat(directReassignCheat, 'test/guard.test.js'));
+  assert.match(
+    check('Write', { file_path: 'test/bypass.test.js', content: directReassignCheat }, 'full'),
+    /No-Happy-Path-Mocks gate violation/
+  );
+});
+
+test('10 concurrent recordCampaign and recordGuardBlock calls in os.tmpdir() produce valid uncorrupted JSON', async () => {
+  const tmp = makeTmpDir();
+  const env = {
+    ...process.env,
+    XDG_CONFIG_HOME: path.join(tmp, '.config'),
+    EDGELORD_STATE_DIR: path.join(tmp, '.state'),
+  };
+
+  await Promise.all(
+    Array.from({ length: 10 }, (_, idx) =>
+      Promise.resolve().then(() => {
+        recordCampaign(
+          tmp,
+          {
+            id: `RT-CONC-${String(idx + 1).padStart(2, '0')}`,
+            targetBoundary: 'hooks/campaign.js->fs',
+            vector: `Concurrent atomic write vector #${idx + 1}`,
+            outcome: 'blocked',
+            reproducer: 'node --test test/hooks.test.js',
+          },
+          env
+        );
+        recordGuardBlock(`sess-${idx}`, 'single-owner', tmp, env);
+      })
+    )
+  );
+
+  const rawJson = fs.readFileSync(path.join(tmp, '.edgelord.json'), 'utf8');
+  const parsed = JSON.parse(rawJson);
+  assert.strictEqual(typeof parsed, 'object');
+  assert.strictEqual(parsed.campaigns.length, 10);
+  assert.strictEqual(parsed.vectorsFired, 10);
+  assert.strictEqual(parsed.blockedByShield, 10);
+
+  const stats = readGuardStats(env);
+  assert.strictEqual(stats.total, 10);
+
+  // Confirm no leftover .tmp files remain after atomic rename
+  const remainingTmp = fs.readdirSync(tmp).filter((f) => f.endsWith('.tmp'));
+  assert.strictEqual(remainingTmp.length, 0);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 test('UserPromptSubmit command parser and subcommands (/edgelord, /ruckus, /ronnie)', () => {
