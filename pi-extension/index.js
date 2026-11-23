@@ -15,6 +15,8 @@ const {
   defaultPersona,
   readGuardStats,
   rules,
+  detectCrewEnsemble,
+  formatEnsembleRules,
 } = require('../hooks/lib.js');
 const {
   readEdgelordConfig,
@@ -193,9 +195,10 @@ export default function registerEdgelordPi(host) {
     const cwd = process.cwd();
     const cfg = readEdgelordConfig(cwd);
     const persona = (cfg && cfg.persona) || defaultPersona();
-    const parts = [rules(activeLevel, persona)];
+    const ensembleInfo = detectCrewEnsemble('edgelord', cwd, process.env);
+    const parts = [formatEnsembleRules(rules(activeLevel, persona), ensembleInfo)];
     try {
-      const projCtx = formatEdgelordContext(cwd);
+      const projCtx = formatEdgelordContext(cwd, process.env, { includeCrew: ensembleInfo.isEnsembleLeader });
       if (projCtx) parts.push(projCtx);
     } catch {}
     const bundle = parts.join('\n\n');

@@ -47,6 +47,8 @@ const {
 } = require('../hooks/campaign');
 const { check, findVibesTamper, findCrewStoreTamper, findHappyPathMockCheat } = require('../hooks/guard');
 const { parseCommand, handleSubcommand } = require('../hooks/prompt');
+const { detectCrewEnsemble, formatEnsembleRules } = require('../hooks/ensemble');
+const { mergeGrokEnabledPluginsToml, syncAllHarnesses } = require('../scripts/install-all');
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'edgelord-test-'));
@@ -718,6 +720,153 @@ test('readVibesHotspots extracts PRISM high-risk paths and syncTelemetryWorkspac
   assert.strictEqual(metaJson.persona, 'ronica');
   assert.ok(metaJson.updatedAtIso);
   assert.ok(metaJson.workspaces[synced.id]);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionStart and SubagentStart', () => {
+  const tmp = makeTmpDir();
+  const soloHome = path.join(tmp, 'solo-home');
+  const soloCwd = path.join(tmp, 'solo-repo');
+  fs.mkdirSync(soloHome, { recursive: true });
+  fs.mkdirSync(soloCwd, { recursive: true });
+
+  // 1. Pure Singleton: no sibling Crew plugins or stores -> emits exact solo rules & footer unchanged
+  const soloInfo = detectCrewEnsemble('edgelord', soloCwd, { HOME: soloHome });
+  assert.strictEqual(soloInfo.isEnsemble, false);
+  assert.strictEqual(soloInfo.isEnsembleLeader, true);
+  assert.deepStrictEqual(soloInfo.installedPeers, ['edgelord']);
+
+  const soloRules = rules('full', 'ron');
+  assert.strictEqual(formatEnsembleRules(soloRules, soloInfo), soloRules);
+  assert.ok(soloRules.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+
+  const soloSessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'solo-sess-1', cwd: soloCwd }),
+    env: { ...process.env, HOME: soloHome, XDG_CONFIG_HOME: path.join(soloHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-solo') },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(soloSessionRes.status, 0);
+  const soloSessionCtx = JSON.parse(soloSessionRes.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(soloSessionCtx.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(!soloSessionCtx.includes('[5-Character Crew Ensemble Active'));
+
+  // 2. Multi-Peer Ensemble: sibling neckbeard & rainmaker installed on harness + stores in cwd
+  const ensHome = path.join(tmp, 'ens-home');
+  const ensCwd = path.join(tmp, 'ens-repo');
+  fs.mkdirSync(path.join(ensHome, '.claude'), { recursive: true });
+  fs.mkdirSync(ensCwd, { recursive: true });
+  fs.writeFileSync(
+    path.join(ensHome, '.claude', 'settings.json'),
+    JSON.stringify({ enabledPlugins: { 'neckbeard@neckbeard': true, 'edgelord@edgelord': true } })
+  );
+  fs.writeFileSync(path.join(ensCwd, '.neckbeard.json'), JSON.stringify({ shared: true, load: '500 rps' }));
+  fs.writeFileSync(path.join(ensCwd, '.edgelord.json'), JSON.stringify({ shared: true, persona: 'ron', vectorsFired: 3, openBreaches: 0, blockedByShield: 3, campaigns: [] }));
+
+  const ensInfo = detectCrewEnsemble('edgelord', ensCwd, { HOME: ensHome });
+  assert.strictEqual(ensInfo.isEnsemble, true);
+  assert.strictEqual(ensInfo.isEnsembleLeader, false);
+  assert.strictEqual(ensInfo.leaderId, 'neckbeard');
+  assert.deepStrictEqual(ensInfo.installedPeers, ['neckbeard', 'edgelord']);
+
+  const ensRules = formatEnsembleRules(soloRules, ensInfo);
+  assert.ok(!ensRules.includes('End every reply with'));
+  assert.ok(ensRules.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+
+  const ensSessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
+    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ens') },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(ensSessionRes.status, 0);
+  const ensSessionCtx = JSON.parse(ensSessionRes.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(ensSessionCtx.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with'));
+  assert.ok(!ensSessionCtx.includes('Crew Peers [active]'), 'Non-leader EdgeLord must not duplicate Crew Peers [active] summary');
+
+  const ensSubRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'subagent-start.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
+    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ens') },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(ensSubRes.status, 0);
+  const ensSubCtx = JSON.parse(ensSubRes.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(ensSubCtx.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with'));
+  assert.ok(!ensSubCtx.includes('Crew Peers [active]'));
+
+  // 3. CREW_SOLO_PERSONA=edgelord overrides ensemble back to pure Singleton
+  const overrideInfo = detectCrewEnsemble('edgelord', ensCwd, { HOME: ensHome, CREW_SOLO_PERSONA: 'edgelord' });
+  assert.strictEqual(overrideInfo.isEnsemble, false);
+  assert.strictEqual(overrideInfo.isEnsembleLeader, true);
+  assert.strictEqual(formatEnsembleRules(soloRules, overrideInfo), soloRules);
+
+  const overrideRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'solo-override-1', cwd: ensCwd }),
+    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ov'), CREW_SOLO_PERSONA: 'edgelord' },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(overrideRes.status, 0);
+  const overrideCtx = JSON.parse(overrideRes.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(overrideCtx.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(overrideCtx.includes('Crew Peers [active]'));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('install-all.js merges Grok TOML arrays cleanly and updates Claude, Codex, and Grok multi-plugin registries', () => {
+  // 1. Multi-line Grok config.toml array merge
+  const multiLineToml = '[ui]\nyolo = false\n\n[plugins]\nenabled = [\n    "neckbeard",\n    "propellerhead",\n]\n';
+  const mergedMulti = mergeGrokEnabledPluginsToml(multiLineToml, 'edgelord');
+  assert.ok(mergedMulti.includes('[plugins]\nenabled = ["neckbeard", "propellerhead", "edgelord"]\n'));
+  assert.strictEqual((mergedMulti.match(/enabled\s*=/g) || []).length, 1);
+  assert.ok(!mergedMulti.includes('\n]'));
+
+  // 2. Duplicate enabled keys collapsed cleanly
+  const dupToml = '[plugins]\nenabled = ["rainmaker"]\nenabled = ["neckbeard"]\n';
+  const mergedDup = mergeGrokEnabledPluginsToml(dupToml, 'edgelord');
+  assert.strictEqual((mergedDup.match(/enabled\s*=/g) || []).length, 1);
+  assert.ok(mergedDup.includes('"rainmaker"'));
+  assert.ok(mergedDup.includes('"neckbeard"'));
+  assert.ok(mergedDup.includes('"edgelord"'));
+
+  // 3. Full isolated HOME sync for Claude Code, Codex, and Grok
+  const tmp = makeTmpDir();
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(path.join(fakeHome, '.claude', 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: {} }));
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), '[marketplaces.neckbeard]\nsource_type = "git"\n');
+  fs.mkdirSync(path.join(fakeHome, '.grok', 'installed-plugins'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.grok', 'config.toml'), multiLineToml);
+
+  const report = syncAllHarnesses({
+    env: { HOME: fakeHome, PATH: '' },
+    autoPull: false,
+    dryRun: false,
+  });
+  assert.ok(report.results.some((r) => r.harness === 'Claude Code' && r.detected));
+  assert.ok(report.results.some((r) => r.harness === 'OpenAI Codex' && r.detected));
+  assert.ok(report.results.some((r) => r.harness === 'Grok CLI' && r.detected));
+
+  const knownMp = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'plugins', 'known_marketplaces.json'), 'utf8'));
+  assert.strictEqual(knownMp.edgelord.source.repo, 'openasocket/EdgeLord');
+
+  const claudeSettings = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
+  assert.strictEqual(claudeSettings.enabledPlugins['edgelord@edgelord'], true);
+  assert.strictEqual(claudeSettings.extraKnownMarketplaces.edgelord.source.repo, 'openasocket/EdgeLord');
+
+  const codexToml = fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8');
+  assert.ok(codexToml.includes('[marketplaces.edgelord]'));
+  assert.ok(codexToml.includes('[plugins."edgelord@edgelord"]\nenabled = true'));
+
+  const grokToml = fs.readFileSync(path.join(fakeHome, '.grok', 'config.toml'), 'utf8');
+  assert.ok(grokToml.includes('enabled = ["neckbeard", "propellerhead", "edgelord"]'));
+
+  const grokReg = JSON.parse(fs.readFileSync(path.join(fakeHome, '.grok', 'installed-plugins', 'registry.json'), 'utf8'));
+  assert.ok(grokReg.repos['edgelord-local'].plugins.edgelord);
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });

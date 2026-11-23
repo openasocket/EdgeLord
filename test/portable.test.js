@@ -70,6 +70,7 @@ test('required SPEC.md repository layout exists', () => {
     'skills/edgelord-gain/SKILL.md',
     'hooks/claude-hooks.json',
     'hooks/lib.js',
+    'hooks/ensemble.js',
     'hooks/corpus.js',
     'hooks/campaign.js',
     'hooks/guard.js',
