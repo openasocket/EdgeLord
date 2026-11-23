@@ -23,8 +23,16 @@ const ALLOWED_SINKS = new Set([
 ]);
 const ALLOWED_OUTCOMES = new Set(['blocked', 'breach', 'verified', 'bulletproof']);
 
-// Universal censorship pattern: blocks URLs, IPv4, emails, internal hostnames, absolute local paths, and real tokens.
-const SENSITIVE_TEXT = /(?:https?:\/\/\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b[\w-]+\.(?:internal|corp|local|lan|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b|\/(?:Users|home|private|var\/folders)\/\S+|[A-Za-z]:\\\S+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,})\b)/gi;
+// Universal censorship pattern: blocks URLs/URIs, IPv4, IPv6, UNC paths, emails, internal hostnames, absolute local paths, and real tokens.
+const SENSITIVE_TEXT = /(?:(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?):\/\/\S+|\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]{0,15}\]|(?:[0-9a-fA-F]{1,4}:){1,7}:[0-9a-fA-F:.]{0,24}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F:.]{1,24}|\b(?:fe80|2001:0?db8|fc00|fd[0-9a-fA-F]{2}):[0-9a-fA-F:.]+|\b(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\b|\\\\(?:\\\\)?[A-Za-z0-9_.-]+(?:\\+[A-Za-z0-9_.$+-]+)+|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b[\w-]+\.(?:internal|corp|local|lan|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b|\/(?:Users|home|private|var\/folders)\/\S+|[A-Za-z]:\\\S+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,})\b)/gi;
+
+let atomicWriteNonce = 0;
+
+function writeAtomicSync(targetFile, content, options) {
+  const tmpFile = `${targetFile}.${process.pid}.${Date.now()}-${++atomicWriteNonce}.tmp`;
+  fs.writeFileSync(tmpFile, content, options);
+  fs.renameSync(tmpFile, targetFile);
+}
 
 function sanitizeText(str, maxLen = 160) {
   if (typeof str !== 'string') return '';
@@ -203,7 +211,7 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
 
   if (merged.shared === false) {
     fs.mkdirSync(path.dirname(localFile), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(localFile, JSON.stringify(merged, null, 2) + '\n', { mode: 0o600 });
+    writeAtomicSync(localFile, JSON.stringify(merged, null, 2) + '\n', { mode: 0o600 });
     try { if (fs.existsSync(sharedFile)) fs.unlinkSync(sharedFile); } catch { /* ignore */ }
     try {
       execFileSync('git', ['rm', '--cached', '-f', '.edgelord.json'], { cwd: root, stdio: 'ignore', timeout: 1500 });
@@ -211,7 +219,7 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
     setGitExclude(root, true);
   } else {
     setGitExclude(root, false);
-    fs.writeFileSync(sharedFile, JSON.stringify(merged, null, 2) + '\n');
+    writeAtomicSync(sharedFile, JSON.stringify(merged, null, 2) + '\n');
     try { if (fs.existsSync(localFile)) fs.unlinkSync(localFile); } catch { /* ignore */ }
   }
   return merged;
