@@ -96,6 +96,8 @@ function writeLevel(sessionId, level, env = process.env) {
   } catch { /* best-effort */ }
 }
 
+let guardAtomicNonce = 0;
+
 function guardStatsPath(env = process.env) {
   return path.join(stateDir(env), 'guard-stats.json');
 }
@@ -113,7 +115,9 @@ function recordGuardBlock(sessionId, kind, cwd = process.cwd(), env = process.en
     if (!data.projects[proj]) data.projects[proj] = { blocks: 0, byKind: {} };
     data.projects[proj].blocks = (Number(data.projects[proj].blocks) || 0) + 1;
     data.projects[proj].byKind[kind] = (Number(data.projects[proj].byKind[kind]) || 0) + 1;
-    fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    const tmpFile = `${file}.${process.pid}.${Date.now()}-${++guardAtomicNonce}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmpFile, file);
   } catch { /* best-effort */ }
 }
 
