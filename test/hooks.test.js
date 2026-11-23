@@ -824,12 +824,14 @@ test('install-all.js merges Grok TOML arrays cleanly and updates Claude, Codex, 
   assert.strictEqual((mergedMulti.match(/enabled\s*=/g) || []).length, 1);
   assert.ok(!mergedMulti.includes('\n]'));
 
-  // 2. Duplicate enabled keys collapsed cleanly
-  const dupToml = '[plugins]\nenabled = ["rainmaker"]\nenabled = ["neckbeard"]\n';
+  // 2. Duplicate enabled keys and orphaned multi-line remnants collapsed cleanly
+  const dupToml = '[plugins]\nenabled = ["rainmaker"]\n    "neckbeard",\n]\nenabled = ["hipster"]\n';
   const mergedDup = mergeGrokEnabledPluginsToml(dupToml, 'edgelord');
   assert.strictEqual((mergedDup.match(/enabled\s*=/g) || []).length, 1);
+  assert.ok(!mergedDup.includes('\n]'));
   assert.ok(mergedDup.includes('"rainmaker"'));
   assert.ok(mergedDup.includes('"neckbeard"'));
+  assert.ok(mergedDup.includes('"hipster"'));
   assert.ok(mergedDup.includes('"edgelord"'));
 
   // 3. Full isolated HOME sync for Claude Code, Codex, and Grok
