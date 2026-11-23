@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "edgelord",
+  "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
+  "owner": {
+    "name": "edgelord contributors"
+  },
+  "plugins": [
+    {
+      "name": "edgelord",
+      "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
+      "source": "./",
+      "category": "security"
+    }
+  ]
+}
