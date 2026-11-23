@@ -132,7 +132,7 @@ function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
   const lines = text.split('\n');
   const collected = new Set();
 
-  // Pass 1: gather existing plugin IDs from any single-line or multi-line enabled = [...] in [plugins].
+  // Pass 1: gather existing plugin IDs from any single-line, multi-line, or orphaned array lines in [plugins].
   let inPlugins = false;
   let inEnabledArray = false;
   for (const line of lines) {
@@ -155,7 +155,8 @@ function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
       continue;
     }
 
-    if (inEnabledArray) {
+    const isOrphanedItem = /^(?:["'][^"']+["']\s*,?\s*)+$/.test(trimmed) || trimmed === ']';
+    if (inEnabledArray || isOrphanedItem) {
       const matches = trimmed.match(/"([^"]+)"|'([^']+)'/g) || [];
       for (const m of matches) {
         const clean = m.slice(1, -1).trim();
@@ -196,7 +197,7 @@ function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
       }
       continue;
     }
-    if (inPlugins && inEnabledArray) {
+    if (inPlugins && (inEnabledArray || /^(?:["'][^"']+["']\s*,?\s*)+$/.test(trimmed) || trimmed === ']')) {
       if (trimmed.includes(']')) inEnabledArray = false;
       continue;
     }
