@@ -6,7 +6,7 @@
   - Implement `scanFallbackBridgeTargets(root)` in `hooks/campaign.js` using zero-dependency regex detectors over tracked source files (`git ls-files` or bounded directory walk, skipping `node_modules`, `.git`, `test`, `dist`) for external ingress (`http-in`, `cli-in`, `webhook-in`), egress (`http-out`), and internal sinks (`auth`, `sql`, `fs`, `serde`, `proc`, `crypto`, `env`, `ai`).
   - Update `selectBridgeTargets(root)` in `hooks/campaign.js` so that when `.neckbeard.json` is missing or has empty boundaries, it falls back to `scanFallbackBridgeTargets(root)` and populates `bridges` (files touching both external and internal sinks), `ingress`, and `internalSinks`.
 
-- [ ] Add an executable sandbox fuzz and concurrency chaos runner to `hooks/corpus.js`:
+- [x] Add an executable sandbox fuzz and concurrency chaos runner to `hooks/corpus.js`:
   - Implement `runHostileCampaign(options)` in `hooks/corpus.js` that creates an isolated `os.tmpdir()` sandbox directory, executes a target function against the selected hostile payload categories (including optional broken/escaping symlink fixture creation inside the temp sandbox), catches unexpected successes vs. fail-closed rejections, cleans up the temp directory, and returns `{ vectorsFired, breaches, blockedByShield, results }`.
   - Implement `runConcurrencyChaos(taskFn, options)` in `hooks/corpus.js` that fires `concurrency` (default `10`) parallel asynchronous invocations of `taskFn` via `Promise.allSettled`, optionally runs an invariant checker afterwards, and returns deterministic race/corruption diagnostics.
 
