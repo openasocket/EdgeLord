@@ -3,7 +3,7 @@
 // Cross-platform (Windows, macOS, Linux) auto-discovery installer & updater for EdgeLord.
 // Finds all installed local AI coding agent harnesses compatible with EdgeLord (Claude Code,
 // Codex, GitHub Copilot CLI, Grok CLI, Antigravity CLI, Gemini CLI, Pi, Oh My Pi, OpenCode,
-// Kilo Code) and updates their plugins/caches to the current EdgeLord release.
+// Kilo Code) and updates their plugins/caches/registries for seamless Singleton or Multi-Peer Ensemble coexistence.
 
 const fs = require('fs');
 const os = require('os');
@@ -13,6 +13,7 @@ const { spawnSync } = require('child_process');
 const ROOT = path.resolve(__dirname, '..');
 const REPO_SLUG = 'openasocket/EdgeLord';
 const REPO_URL = 'https://github.com/openasocket/EdgeLord';
+const REPO_GIT_URL = `${REPO_URL}.git`;
 
 const SYNC_ITEMS = [
   'AGENTS.md',
@@ -118,6 +119,96 @@ function getLatestCommitSha() {
   return res.ok ? res.stdout.slice(0, 40) : '';
 }
 
+/**
+ * Safely merges a plugin ID into the `[plugins]` section's `enabled = [...]` array in Grok's config.toml,
+ * supporting both single-line and multi-line arrays and collapsing duplicate `enabled` keys under `[plugins]`.
+ */
+function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
+  const text = String(tomlContent || '');
+  if (!/^\[plugins\]\s*$/m.test(text)) {
+    return (text.trimEnd() ? text.trimEnd() + '\n\n' : '') + `[plugins]\nenabled = ["${pluginId}"]\n`;
+  }
+
+  const lines = text.split('\n');
+  const collected = new Set();
+
+  // Pass 1: gather existing plugin IDs from any single-line or multi-line enabled = [...] in [plugins].
+  let inPlugins = false;
+  let inEnabledArray = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\[.+\]$/.test(trimmed)) {
+      inPlugins = trimmed === '[plugins]';
+      inEnabledArray = false;
+      continue;
+    }
+    if (!inPlugins) continue;
+
+    if (!inEnabledArray && /^enabled\s*=\s*\[/.test(trimmed)) {
+      const afterEq = trimmed.slice(trimmed.indexOf('['));
+      const matches = afterEq.match(/"([^"]+)"|'([^']+)'/g) || [];
+      for (const m of matches) {
+        const clean = m.slice(1, -1).trim();
+        if (clean) collected.add(clean);
+      }
+      if (!afterEq.includes(']')) inEnabledArray = true;
+      continue;
+    }
+
+    if (inEnabledArray) {
+      const matches = trimmed.match(/"([^"]+)"|'([^']+)'/g) || [];
+      for (const m of matches) {
+        const clean = m.slice(1, -1).trim();
+        if (clean) collected.add(clean);
+      }
+      if (trimmed.includes(']')) inEnabledArray = false;
+    }
+  }
+
+  collected.add(pluginId);
+  const formattedArray = `enabled = [${[...collected].map((p) => `"${p}"`).join(', ')}]`;
+
+  // Pass 2: rewrite [plugins] with a single canonical enabled = [...] line.
+  const out = [];
+  inPlugins = false;
+  inEnabledArray = false;
+  let insertedEnabledLine = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\[.+\]$/.test(trimmed)) {
+      if (inPlugins && !insertedEnabledLine) {
+        out.push(formattedArray);
+        insertedEnabledLine = true;
+      }
+      inPlugins = trimmed === '[plugins]';
+      inEnabledArray = false;
+      out.push(line);
+      continue;
+    }
+    if (inPlugins && !inEnabledArray && /^enabled\s*=\s*\[/.test(trimmed)) {
+      if (!insertedEnabledLine) {
+        out.push(formattedArray);
+        insertedEnabledLine = true;
+      }
+      if (!trimmed.slice(trimmed.indexOf('[')).includes(']')) {
+        inEnabledArray = true;
+      }
+      continue;
+    }
+    if (inPlugins && inEnabledArray) {
+      if (trimmed.includes(']')) inEnabledArray = false;
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (inPlugins && !insertedEnabledLine) {
+    out.push(formattedArray);
+  }
+  return out.join('\n').replace(/\n+$/, '\n');
+}
+
 function syncClaudeCode(binPath, home, version, commitSha, opts) {
   const claudeRoot = opts.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   const pluginsRoot = path.join(claudeRoot, 'plugins');
@@ -138,45 +229,66 @@ function syncClaudeCode(binPath, home, version, commitSha, opts) {
     actions.push('CLI updated');
   }
 
-  if (fs.existsSync(pluginsRoot)) {
+  if (fs.existsSync(claudeRoot)) {
+    fs.mkdirSync(pluginsRoot, { recursive: true });
+    const nowIso = new Date().toISOString();
     const mpDir = path.join(pluginsRoot, 'marketplaces', 'edgelord');
     copyTreeFiltered(ROOT, mpDir);
 
     const cacheParent = path.join(pluginsRoot, 'cache', 'edgelord', 'edgelord');
     const targetCacheDir = path.join(cacheParent, version);
     copyTreeFiltered(ROOT, targetCacheDir);
+    if (fs.existsSync(cacheParent)) {
+      for (const sub of fs.readdirSync(cacheParent)) {
+        const subPath = path.join(cacheParent, sub);
+        if (sub !== version && fs.statSync(subPath).isDirectory()) {
+          copyTreeFiltered(ROOT, subPath);
+        }
+      }
+    }
+
+    const knownMpFile = path.join(pluginsRoot, 'known_marketplaces.json');
+    try {
+      const known = fs.existsSync(knownMpFile) ? JSON.parse(fs.readFileSync(knownMpFile, 'utf8')) : {};
+      known.edgelord = {
+        source: { source: 'github', repo: REPO_SLUG },
+        installLocation: mpDir,
+        lastUpdated: nowIso,
+      };
+      fs.writeFileSync(knownMpFile, JSON.stringify(known, null, 2) + '\n');
+    } catch { /* best-effort */ }
 
     const installedFile = path.join(pluginsRoot, 'installed_plugins.json');
-    if (fs.existsSync(installedFile)) {
-      try {
-        const data = JSON.parse(fs.readFileSync(installedFile, 'utf8'));
-        data.plugins = data.plugins || {};
-        const nowIso = new Date().toISOString();
-        const prevEntry = Array.isArray(data.plugins['edgelord@edgelord']) && data.plugins['edgelord@edgelord'][0];
-        data.plugins['edgelord@edgelord'] = [
-          {
-            scope: (prevEntry && prevEntry.scope) || 'user',
-            installPath: targetCacheDir,
-            version,
-            installedAt: (prevEntry && prevEntry.installedAt) || nowIso,
-            lastUpdated: nowIso,
-            ...(commitSha ? { gitCommitSha: commitSha } : {}),
-          },
-        ];
-        fs.writeFileSync(installedFile, JSON.stringify(data, null, 2) + '\n');
-      } catch {}
-    }
+    try {
+      const data = fs.existsSync(installedFile) ? JSON.parse(fs.readFileSync(installedFile, 'utf8')) : { version: 2, plugins: {} };
+      data.plugins = data.plugins || {};
+      const prevEntry = Array.isArray(data.plugins['edgelord@edgelord']) && data.plugins['edgelord@edgelord'][0];
+      data.plugins['edgelord@edgelord'] = [
+        {
+          scope: (prevEntry && prevEntry.scope) || 'user',
+          installPath: targetCacheDir,
+          version,
+          installedAt: (prevEntry && prevEntry.installedAt) || nowIso,
+          lastUpdated: nowIso,
+          ...(commitSha ? { gitCommitSha: commitSha } : {}),
+        },
+      ];
+      fs.writeFileSync(installedFile, JSON.stringify(data, null, 2) + '\n');
+    } catch { /* best-effort */ }
 
     const settingsFile = path.join(claudeRoot, 'settings.json');
-    if (fs.existsSync(settingsFile)) {
-      try {
-        const s = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-        s.enabledPlugins = s.enabledPlugins || {};
-        s.enabledPlugins['edgelord@edgelord'] = true;
-        fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2) + '\n');
-      } catch {}
-    }
-    actions.push(`cache synced -> v${version}`);
+    try {
+      const s = fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {};
+      s.enabledPlugins = s.enabledPlugins || {};
+      s.enabledPlugins['edgelord@edgelord'] = true;
+      s.extraKnownMarketplaces = s.extraKnownMarketplaces || {};
+      s.extraKnownMarketplaces.edgelord = {
+        source: { source: 'github', repo: REPO_SLUG },
+      };
+      fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2) + '\n');
+    } catch { /* best-effort */ }
+
+    actions.push(`cache & marketplace synced -> v${version}`);
   }
 
   return { harness: 'Claude Code', detected: true, binary: binPath || claudeRoot, action: actions.join(' · ') };
@@ -200,7 +312,40 @@ function syncCodex(binPath, home, version, opts) {
   if (fs.existsSync(codexRoot)) {
     const targetCacheDir = path.join(cacheParent, version);
     copyTreeFiltered(ROOT, targetCacheDir);
-    actions.push(`cache synced -> v${version}`);
+    if (fs.existsSync(cacheParent)) {
+      for (const sub of fs.readdirSync(cacheParent)) {
+        const subPath = path.join(cacheParent, sub);
+        if (sub !== version && fs.statSync(subPath).isDirectory()) {
+          copyTreeFiltered(ROOT, subPath);
+        }
+      }
+    }
+
+    const configToml = path.join(codexRoot, 'config.toml');
+    try {
+      let toml = fs.existsSync(configToml) ? fs.readFileSync(configToml, 'utf8') : '';
+      let changed = false;
+      if (!toml.includes('[marketplaces.edgelord]')) {
+        toml = (toml.trimEnd() ? toml.trimEnd() + '\n\n' : '') + `[marketplaces.edgelord]\nsource_type = "git"\nsource = "${REPO_GIT_URL}"\n`;
+        changed = true;
+      }
+      if (!toml.includes('[plugins."edgelord@edgelord"]')) {
+        toml = (toml.trimEnd() ? toml.trimEnd() + '\n\n' : '') + '[plugins."edgelord@edgelord"]\nenabled = true\n';
+        changed = true;
+      } else {
+        const updated = toml.replace(
+          /(\[plugins\."edgelord@edgelord"\]\s*\n\s*enabled\s*=\s*)false/g,
+          '$1true'
+        );
+        if (updated !== toml) {
+          toml = updated;
+          changed = true;
+        }
+      }
+      if (changed) fs.writeFileSync(configToml, toml, 'utf8');
+    } catch { /* best-effort */ }
+
+    actions.push(`cache & config synced -> v${version}`);
   }
 
   return { harness: 'OpenAI Codex', detected: true, binary: binPath || codexRoot, action: actions.join(' · ') || `updated to v${version}` };
@@ -219,13 +364,45 @@ function syncGrok(binPath, home, version, commitSha, opts) {
     runCliSafe(binPath, ['plugin', 'install', REPO_SLUG, '--trust'], opts.env);
   }
 
-  const installedDir = path.join(grokRoot, 'installed-plugins');
-  if (fs.existsSync(installedDir)) {
-    const entries = fs.readdirSync(installedDir).filter((e) => e.startsWith('edgelord'));
+  if (fs.existsSync(grokRoot)) {
+    const nowIso = new Date().toISOString();
+    const installedDir = path.join(grokRoot, 'installed-plugins');
+    fs.mkdirSync(installedDir, { recursive: true });
+    const entries = fs.readdirSync(installedDir).filter((e) => e === 'edgelord' || e.startsWith('edgelord-'));
     const targetFolder = entries[0] || 'edgelord-local';
     const targetPath = path.join(installedDir, targetFolder);
     copyTreeFiltered(ROOT, targetPath);
+
+    const regFile = path.join(installedDir, 'registry.json');
+    try {
+      const reg = fs.existsSync(regFile) ? JSON.parse(fs.readFileSync(regFile, 'utf8')) : { version: 1, repos: {} };
+      reg.version = reg.version || 1;
+      reg.repos = reg.repos || {};
+      const existing = reg.repos[targetFolder];
+      reg.repos[targetFolder] = {
+        kind: {
+          type: 'Git',
+          url: REPO_URL,
+          commit: commitSha || (existing && existing.kind && existing.kind.commit) || 'HEAD',
+        },
+        installed_at: (existing && existing.installed_at) || nowIso,
+        updated_at: nowIso,
+        path: targetPath,
+        plugins: { edgelord: {} },
+      };
+      fs.writeFileSync(regFile, JSON.stringify(reg, null, 2) + '\n', 'utf8');
+    } catch { /* best-effort */ }
     actions.push(`synced ${targetFolder} -> v${version}`);
+
+    const cfgFile = path.join(grokRoot, 'config.toml');
+    try {
+      const raw = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : '';
+      const merged = mergeGrokEnabledPluginsToml(raw, 'edgelord');
+      if (merged !== raw) {
+        fs.writeFileSync(cfgFile, merged, 'utf8');
+        actions.push('enabled in config.toml');
+      }
+    } catch { /* best-effort */ }
   }
 
   return { harness: 'Grok CLI', detected: true, binary: binPath || grokRoot, action: actions.join(' · ') || `updated to v${version}` };
@@ -309,7 +486,17 @@ function syncPiAndOpenCode(bins, home, version, opts) {
 function syncAllHarnesses(options = {}) {
   const env = options.env || process.env;
   const dryRun = Boolean(options.dryRun);
+  const autoPull = options.autoPull !== false && !dryRun;
   const home = getHomeDir(env);
+
+  const gitBin = findBinaryOnPath('git', env);
+  if (autoPull && gitBin && fs.existsSync(path.join(ROOT, '.git'))) {
+    const statusRes = runCliSafe(gitBin, ['status', '--porcelain'], env, 5000);
+    if (statusRes.ok && statusRes.stdout === '') {
+      runCliSafe(gitBin, ['pull', '--ff-only', 'origin', 'main', '--tags'], env, 15000);
+    }
+  }
+
   const version = readCurrentVersion();
   const commitSha = getLatestCommitSha();
 
@@ -365,8 +552,9 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   const dryRun = args.includes('--dry-run');
   const asJson = args.includes('--json');
+  const noPull = args.includes('--no-pull');
 
-  const report = syncAllHarnesses({ dryRun });
+  const report = syncAllHarnesses({ dryRun, autoPull: !noPull });
   if (asJson) {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
   } else {
@@ -376,6 +564,7 @@ if (require.main === module) {
 
 module.exports = {
   findBinaryOnPath,
+  mergeGrokEnabledPluginsToml,
   syncAllHarnesses,
   formatSyncReport,
 };

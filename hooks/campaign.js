@@ -931,7 +931,7 @@ function syncTelemetryWorkspace(root = process.cwd(), env = process.env, cfgOver
   return entry;
 }
 
-function formatEdgelordContext(root = process.cwd(), env = process.env) {
+function formatEdgelordContext(root = process.cwd(), env = process.env, options = {}) {
   const cfg = readEdgelordConfig(root, env);
   const targets = selectBridgeTargets(root);
   const lines = [];
@@ -962,8 +962,10 @@ function formatEdgelordContext(root = process.cwd(), env = process.env) {
     lines.push(`VIBES (.ai-audit/): ${parts.join(' · ')}`);
   }
 
-  const crewLine = formatCrewContext(root);
-  if (crewLine) lines.push(crewLine);
+  if (!options || options.includeCrew !== false) {
+    const crewLine = formatCrewContext(root);
+    if (crewLine) lines.push(crewLine);
+  }
   return lines.join('\n');
 }
 
