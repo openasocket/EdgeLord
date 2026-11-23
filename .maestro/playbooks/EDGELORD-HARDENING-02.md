@@ -10,7 +10,7 @@
   - Implement `runHostileCampaign(options)` in `hooks/corpus.js` that creates an isolated `os.tmpdir()` sandbox directory, executes a target function against the selected hostile payload categories (including optional broken/escaping symlink fixture creation inside the temp sandbox), catches unexpected successes vs. fail-closed rejections, cleans up the temp directory, and returns `{ vectorsFired, breaches, blockedByShield, results }`.
   - Implement `runConcurrencyChaos(taskFn, options)` in `hooks/corpus.js` that fires `concurrency` (default `10`) parallel asynchronous invocations of `taskFn` via `Promise.allSettled`, optionally runs an invariant checker afterwards, and returns deterministic race/corruption diagnostics.
 
-- [ ] Implement closed-loop breach re-verification (`verifyCampaigns`) and `/edgelord verify` in `hooks/campaign.js`, `hooks/prompt.js`, and `pi-extension/index.js`:
+- [x] Implement closed-loop breach re-verification (`verifyCampaigns`) and `/edgelord verify` in `hooks/campaign.js`, `hooks/prompt.js`, and `pi-extension/index.js`:
   - Add `verifyCampaigns(root, env)` in `hooks/campaign.js` that iterates over campaigns with `outcome === 'breach'` in `.edgelord.json`, executes each campaign's local test `reproducer` command via `spawnSync` (strictly rejecting shell metacharacters and allowing only safe test runner commands such as `node --test ...` or `npm test`), flips passing campaigns from `'breach'` to `'blocked'`, updates `openBreaches` and `blockedByShield`, and marks matching `from: "edgelord"` entries in `.rainmaker-inbox.jsonl` as `"status": "resolved"`.
   - Wire `/edgelord verify` (and `/ruckus verify`, `/ronnie verify`) in `hooks/prompt.js` and `pi-extension/index.js`.
 

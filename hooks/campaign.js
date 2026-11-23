@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { normalizePersona, personaDisplayName, DEFAULT_PERSONA } = require('./lib');
 
 const CREW_PEER_FILES = {
@@ -489,6 +489,207 @@ function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) 
   return next;
 }
 
+const UNSAFE_REPRODUCER_CHARS = /[;&|$`<>\\\r\n\0()'"]/;
+const DISALLOWED_NODE_FLAGS = /^(?:-(?:e|p|c|r)|--(?:eval|print|require|import|loader|experimental-loader|inspect|inspect-brk))(?:=|$)/;
+const SAFE_REPRO_ARG = /^[\w./*-]+$/;
+
+function parseSafeReproducerCommand(reproducer, root) {
+  const raw = String(reproducer || '').trim();
+  if (!raw || UNSAFE_REPRODUCER_CHARS.test(raw) || raw.includes('..')) {
+    return { safe: false, reason: 'reproducer contains shell metacharacters or path traversal' };
+  }
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { safe: false, reason: 'empty reproducer command' };
+
+  const bin = tokens[0];
+  const args = tokens.slice(1);
+  for (const arg of args) {
+    if (!SAFE_REPRO_ARG.test(arg) || arg.startsWith('/') || arg.includes('..') || DISALLOWED_NODE_FLAGS.test(arg)) {
+      return { safe: false, reason: `disallowed argument in reproducer: ${arg}` };
+    }
+  }
+
+  const expandGlobArg = (arg) => {
+    if (!arg.includes('*')) return [arg];
+    const dirPart = path.posix.dirname(arg);
+    const basePattern = path.posix.basename(arg);
+    const regexStr = '^' + basePattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$';
+    const re = new RegExp(regexStr);
+    const absDir = path.join(root, dirPart === '.' ? '' : dirPart);
+    try {
+      const matched = fs
+        .readdirSync(absDir)
+        .filter((f) => re.test(f))
+        .sort()
+        .map((f) => (dirPart === '.' ? f : `${dirPart}/${f}`));
+      return matched.length > 0 ? matched : [arg];
+    } catch {
+      return [arg];
+    }
+  };
+
+  if (bin === 'node') {
+    if (args[0] !== '--test') {
+      return { safe: false, reason: 'node reproducer must start with node --test' };
+    }
+    const expanded = [];
+    for (const a of args) {
+      expanded.push(...expandGlobArg(a));
+    }
+    return { safe: true, bin: process.execPath, args: expanded };
+  }
+
+  if (bin === 'npm') {
+    const isNpmTest = args[0] === 'test' || (args[0] === 'run' && args[1] === 'test');
+    if (!isNpmTest) {
+      return { safe: false, reason: 'npm reproducer must be npm test or npm run test' };
+    }
+    return { safe: true, bin: 'npm', args };
+  }
+
+  if (
+    bin === 'pytest' ||
+    (bin === 'go' && args[0] === 'test') ||
+    (bin === 'cargo' && args[0] === 'test')
+  ) {
+    return { safe: true, bin, args };
+  }
+
+  return { safe: false, reason: `unsupported test runner in reproducer: ${bin}` };
+}
+
+// Re-verifies open breach campaigns in .edgelord.json by executing their safe local test reproducer commands.
+function verifyCampaigns(root = process.cwd(), env = process.env) {
+  const existing = readEdgelordConfig(root, env);
+  if (!existing || !Array.isArray(existing.campaigns)) {
+    return {
+      checked: 0,
+      resolved: 0,
+      stillOpen: 0,
+      resolvedIds: [],
+      stillOpenIds: [],
+      inboxResolved: 0,
+      openBreaches: 0,
+      blockedByShield: 0,
+      results: [],
+    };
+  }
+
+  const nextCampaigns = existing.campaigns.map((c) => ({ ...c }));
+  const resolvedIds = [];
+  const resolvedBoundaries = new Set();
+  const resolvedVectors = [];
+  const stillOpenIds = [];
+  const results = [];
+  let checked = 0;
+
+  for (let i = 0; i < nextCampaigns.length; i++) {
+    const item = nextCampaigns[i];
+    if (item.outcome !== 'breach') continue;
+    checked++;
+    const parsedCmd = parseSafeReproducerCommand(item.reproducer, root);
+    if (!parsedCmd.safe) {
+      stillOpenIds.push(item.id);
+      results.push({
+        id: item.id,
+        reproducer: item.reproducer,
+        passed: false,
+        reason: parsedCmd.reason,
+      });
+      continue;
+    }
+
+    const proc = spawnSync(parsedCmd.bin, parsedCmd.args, {
+      cwd: root,
+      env,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 15000,
+      shell: false,
+    });
+
+    if (proc.status === 0 && !proc.error) {
+      item.outcome = 'blocked';
+      resolvedIds.push(item.id);
+      if (item.targetBoundary) resolvedBoundaries.add(item.targetBoundary);
+      if (item.vector) resolvedVectors.push(item.vector);
+      results.push({
+        id: item.id,
+        reproducer: item.reproducer,
+        passed: true,
+        reason: null,
+      });
+    } else {
+      stillOpenIds.push(item.id);
+      results.push({
+        id: item.id,
+        reproducer: item.reproducer,
+        passed: false,
+        reason: proc.error ? String(proc.error.message || proc.error) : `exit status ${proc.status}`,
+      });
+    }
+  }
+
+  let updatedConfig = existing;
+  let inboxResolved = 0;
+
+  if (resolvedIds.length > 0) {
+    updatedConfig = writeEdgelordConfig(
+      root,
+      {
+        campaigns: nextCampaigns,
+        openBreaches: nextCampaigns.filter((c) => c.outcome === 'breach').length,
+        blockedByShield: (Number(existing.blockedByShield) || 0) + resolvedIds.length,
+      },
+      env
+    );
+
+    const inboxPath = path.join(root, RAINMAKER_INBOX_FILE);
+    if (fs.existsSync(inboxPath)) {
+      try {
+        const expectedInboxIds = new Set(resolvedIds.flatMap((id) => [id.toLowerCase(), `el-${id.toLowerCase()}`]));
+        const rawLines = fs.readFileSync(inboxPath, 'utf8').split('\n');
+        const updatedLines = [];
+        for (const line of rawLines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const entry = JSON.parse(trimmed);
+            if (entry && entry.from === 'edgelord' && entry.status !== 'resolved') {
+              const entryId = String(entry.id || '').toLowerCase();
+              const boundaryMatch = entry.boundary && resolvedBoundaries.has(entry.boundary);
+              const vectorMatch = typeof entry.summary === 'string' && resolvedVectors.some((v) => entry.summary.includes(v));
+              if (expectedInboxIds.has(entryId) || boundaryMatch || vectorMatch) {
+                entry.status = 'resolved';
+                inboxResolved++;
+              }
+            }
+            updatedLines.push(JSON.stringify(entry));
+          } catch {
+            updatedLines.push(trimmed);
+          }
+        }
+        if (inboxResolved > 0) {
+          writeAtomicSync(inboxPath, updatedLines.join('\n') + '\n', 'utf8');
+        }
+      } catch { /* best-effort inbox resolution */ }
+    }
+  }
+
+  return {
+    checked,
+    resolved: resolvedIds.length,
+    stillOpen: stillOpenIds.length,
+    resolvedIds,
+    stillOpenIds,
+    inboxResolved,
+    openBreaches: updatedConfig.openBreaches,
+    blockedByShield: updatedConfig.blockedByShield,
+    config: updatedConfig,
+    results,
+  };
+}
+
 function readCrewPeerStores(root = process.cwd()) {
   const peers = {};
   for (const [key, relFile] of Object.entries(CREW_PEER_FILES)) {
@@ -596,6 +797,7 @@ module.exports = {
   selectBridgeTargets,
   appendRainmakerInboxBreach,
   recordCampaign,
+  verifyCampaigns,
   readCrewPeerStores,
   formatCrewContext,
   formatEdgelordContext,
