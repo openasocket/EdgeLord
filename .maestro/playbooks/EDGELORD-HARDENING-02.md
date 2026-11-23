@@ -2,7 +2,7 @@
 
 <!-- MAESTRO:MODEL tier="high" effort="high" reason="Building the standalone multi-language bridge detector, ephemeral os.tmpdir() chaos/fuzz runner, closed-loop reproducer verifier, and VIBES/telemetry integration requires end-to-end systems work across hooks and adapters." -->
 
-- [ ] Add standalone `[ext] ➔ [int]` cross-boundary bridge discovery to `hooks/campaign.js` when `.neckbeard.json` is absent:
+- [x] Add standalone `[ext] ➔ [int]` cross-boundary bridge discovery to `hooks/campaign.js` when `.neckbeard.json` is absent:
   - Implement `scanFallbackBridgeTargets(root)` in `hooks/campaign.js` using zero-dependency regex detectors over tracked source files (`git ls-files` or bounded directory walk, skipping `node_modules`, `.git`, `test`, `dist`) for external ingress (`http-in`, `cli-in`, `webhook-in`), egress (`http-out`), and internal sinks (`auth`, `sql`, `fs`, `serde`, `proc`, `crypto`, `env`, `ai`).
   - Update `selectBridgeTargets(root)` in `hooks/campaign.js` so that when `.neckbeard.json` is missing or has empty boundaries, it falls back to `scanFallbackBridgeTargets(root)` and populates `bridges` (files touching both external and internal sinks), `ingress`, and `internalSinks`.
 
