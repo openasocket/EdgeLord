@@ -21,6 +21,7 @@ const {
   readEdgelordConfig,
   writeEdgelordConfig,
   selectBridgeTargets,
+  verifyCampaigns,
   formatCrewContext,
   formatEdgelordContext,
 } = require('./campaign');
@@ -50,6 +51,7 @@ function parseCommand(prompt) {
     if (sub === 'target' || sub === 'targets') return { action: 'target', value: '' };
     if (sub === 'corpus') return { action: 'corpus', value: 'all' };
     if (sub === 'crew') return { action: 'crew' };
+    if (sub === 'verify') return { action: 'verify' };
     if (sub === 'share') return { action: 'share', value: '' };
     return 'unknown';
   }
@@ -68,6 +70,7 @@ function parseCommand(prompt) {
       : 'unknown';
   }
   if (sub === 'crew') return { action: 'crew' };
+  if (sub === 'verify') return { action: 'verify' };
   if (sub === 'share') {
     const mode = tokens[1].toLowerCase();
     return mode === 'on' || mode === 'off' ? { action: 'share', value: mode } : 'unknown';
@@ -111,6 +114,11 @@ function handleSubcommand(cmd, cwd) {
     return `EDGELORD (Ruckus Ron / Ruckus Ronica) 5-Character Crew Status:\n${crewSummary}\n\n${formatEdgelordContext(cwd)}`;
   }
 
+  if (cmd.action === 'verify') {
+    const report = verifyCampaigns(cwd);
+    return `EDGELORD breach verification complete: ${report.resolved}/${report.checked} open breach(es) resolved (${report.openBreaches} remaining, ${report.inboxResolved} inbox entry/entries marked resolved).\n\n${formatEdgelordContext(cwd)}`;
+  }
+
   if (cmd.action === 'share') {
     if (!cmd.value) {
       const cfg = readEdgelordConfig(cwd);
@@ -149,7 +157,7 @@ async function main() {
   if (cmd === 'unknown') {
     emitContext(
       'UserPromptSubmit',
-      `EDGELORD: unknown command or level. Use lite, full, paranoid, off, persona ron|ronica, target <boundary>, corpus [path|proto|script|shell|sql|prompt|idor], share on|off, or crew. Level stays ${current}.`
+      `EDGELORD: unknown command or level. Use lite, full, paranoid, off, persona ron|ronica, target <boundary>, corpus [path|proto|script|shell|sql|prompt|idor], verify, share on|off, or crew. Level stays ${current}.`
     );
     return;
   }

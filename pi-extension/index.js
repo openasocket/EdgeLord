@@ -20,6 +20,7 @@ const {
   readEdgelordConfig,
   writeEdgelordConfig,
   selectBridgeTargets,
+  verifyCampaigns,
   formatEdgelordContext,
   formatCrewContext,
 } = require('../hooks/campaign.js');
@@ -35,6 +36,7 @@ export function parseEdgelordCommand(rawInput, currentLevel = DEFAULT_LEVEL) {
   const verb = parts[0].toLowerCase();
   if (verb === 'status') return { type: 'status' };
   if (verb === 'crew') return { type: 'crew' };
+  if (verb === 'verify') return { type: 'verify' };
   if (verb === 'persona') {
     const p = normalizePersona(parts[1]);
     return p ? { type: 'persona', value: p } : { type: 'invalid' };
@@ -86,7 +88,7 @@ export default function registerEdgelordPi(host) {
     description: 'Configure EdgeLord level (lite|full|paranoid|off), persona (ron|ronica), target boundary, or git sharing',
     getArgumentCompletions: (prefix) => {
       const p = String(prefix || '').trimStart();
-      return [...LEVELS, 'ultra', 'off', 'status', 'persona ron', 'persona ronica', 'target ', 'crew', 'share on', 'share off']
+      return [...LEVELS, 'ultra', 'off', 'status', 'persona ron', 'persona ronica', 'target ', 'verify', 'crew', 'share on', 'share off']
         .filter((opt) => opt.startsWith(p))
         .map((value) => ({ value, label: value }));
     },
@@ -129,6 +131,15 @@ export default function registerEdgelordPi(host) {
         ctx?.ui?.notify?.(formatCrewContext(process.cwd()) || 'No sibling Crew stores found.', 'info');
         return;
       }
+      if (cmd.type === 'verify') {
+        const report = verifyCampaigns(process.cwd());
+        renderStatusStrip(ctx);
+        ctx?.ui?.notify?.(
+          `EdgeLord verify: ${report.resolved}/${report.checked} open breach(es) resolved (${report.openBreaches} remaining).`,
+          'info'
+        );
+        return;
+      }
       if (cmd.type === 'share') {
         const shared = cmd.value === 'on';
         writeEdgelordConfig(process.cwd(), { shared });
@@ -136,7 +147,7 @@ export default function registerEdgelordPi(host) {
         ctx?.ui?.notify?.(`Git sharing of .edgelord.json ${shared ? 'enabled' : 'disabled (moved local)'}.`, 'info');
         return;
       }
-      ctx?.ui?.notify?.('Usage: /edgelord [lite|full|paranoid|off|persona ron|ronica|target <boundary>|crew|share on|off]', 'warning');
+      ctx?.ui?.notify?.('Usage: /edgelord [lite|full|paranoid|off|persona ron|ronica|target <boundary>|verify|crew|share on|off]', 'warning');
     },
   };
 
