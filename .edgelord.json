@@ -1,9 +1,9 @@
 {
   "shared": true,
   "persona": "ron",
-  "vectorsFired": 36,
+  "vectorsFired": 64,
   "openBreaches": 0,
-  "blockedByShield": 36,
+  "blockedByShield": 64,
   "campaigns": [
     {
       "id": "RT-01",
@@ -30,6 +30,34 @@
       "id": "RT-04",
       "targetBoundary": "hooks/campaign.js->fs",
       "vector": "Fire 10 concurrent recordCampaign and recordGuardBlock calls against atomic temp-file + fs.renameSync writer",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-05",
+      "targetBoundary": "hooks/campaign.js->fs",
+      "vector": "Scan standalone workspace without .neckbeard.json via scanFallbackBridgeTargets skipping test/ and node_modules/",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-06",
+      "targetBoundary": "hooks/corpus.js->fs,serde",
+      "vector": "Execute runHostileCampaign and runConcurrencyChaos in os.tmpdir() sandbox with escaping symlinks and parallel race assertions",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-07",
+      "targetBoundary": "hooks/campaign.js->proc,fs",
+      "vector": "Inject shell metacharacter reproducer into verifyCampaigns while re-verifying passing breach and resolving .rainmaker-inbox.jsonl",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-08",
+      "targetBoundary": "hooks/campaign.js->fs,serde",
+      "vector": "Extract high-risk PRISM hotspots from .ai-audit/annotations.jsonl and persist censored telemetry to workspaces-meta.json",
       "outcome": "blocked",
       "reproducer": "node --test test/hooks.test.js"
     }

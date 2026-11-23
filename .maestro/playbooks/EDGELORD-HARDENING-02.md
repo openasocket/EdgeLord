@@ -18,7 +18,7 @@
   - Add `readVibesHotspots(root)` in `hooks/campaign.js` to read `.ai-audit/annotations.jsonl` and `.ai-audit/incidents/` when present, extracting high-risk PRISM file paths and active incident IDs to surface in `formatEdgelordContext(root, env)`.
   - Add `syncTelemetryWorkspace(root, env)` in `hooks/campaign.js` (invoked on `writeEdgelordConfig` and `SessionStart`) that writes sanitized workspace campaign totals (`vectorsFired`, `openBreaches`, `blockedByShield`, `persona`, `updatedAtIso`) to `${configBase(env)}/edgelord/telemetry/workspaces-meta.json`.
 
-- [ ] Add unit and integration tests for Phase 2 capabilities in `test/hooks.test.js` and run `npm test`:
+- [x] Add unit and integration tests for Phase 2 capabilities in `test/hooks.test.js` and run `npm test`:
   - Test `selectBridgeTargets(tmp)` in a workspace without `.neckbeard.json` to confirm `scanFallbackBridgeTargets` discovers `[ext] ➔ [int]` bridges from source files.
   - Test `runHostileCampaign()` and `runConcurrencyChaos()` in `hooks/corpus.js` against both a vulnerable parser (`BREACH`) and a fail-closed sanitizer (`BULLETPROOF`).
   - Test `verifyCampaigns()` and `/edgelord verify` transitioning an open breach in `.edgelord.json` to `'blocked'` and updating `.rainmaker-inbox.jsonl` to `'resolved'`.

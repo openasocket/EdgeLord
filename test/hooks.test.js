@@ -25,15 +25,22 @@ const {
   getCorpusForCategory,
   buildHostileCorpus,
   generateLoadSpikePayload,
+  runHostileCampaign,
+  runConcurrencyChaos,
 } = require('../hooks/corpus');
 const {
   checkEdgelordJson,
   checkCrewStoreJson,
+  sanitizeBoundaryTarget,
   sanitizeEdgelordConfig,
   readEdgelordConfig,
   writeEdgelordConfig,
+  scanFallbackBridgeTargets,
   selectBridgeTargets,
   recordCampaign,
+  verifyCampaigns,
+  readVibesHotspots,
+  syncTelemetryWorkspace,
   readCrewPeerStores,
   formatCrewContext,
   formatEdgelordContext,
@@ -473,4 +480,244 @@ test('SessionStart and SubagentStart hook executables emit valid JSON context', 
   const subJson = JSON.parse(subRes.stdout);
   assert.strictEqual(subJson.hookSpecificOutput.hookEventName, 'SubagentStart');
   assert.ok(subJson.hookSpecificOutput.additionalContext.includes('Hostile Escalation Ladder'));
+});
+
+test('selectBridgeTargets falls back to scanFallbackBridgeTargets when .neckbeard.json is absent', () => {
+  const tmp = makeTmpDir();
+  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'test'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'node_modules', 'fake'), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(tmp, 'src', 'api.js'),
+    "const fs = require('fs');\napp.post('/webhook', (req, res) => { const data = JSON.parse(req.body); db.query('SELECT * FROM users'); fs.readFileSync('a'); });\n"
+  );
+  fs.writeFileSync(
+    path.join(tmp, 'src', 'cli.js'),
+    "const { spawnSync } = require('child_process');\nconst arg = process.argv[2];\nspawnSync('ls', [arg]);\n"
+  );
+  fs.writeFileSync(
+    path.join(tmp, 'test', 'ignored.test.js'),
+    "app.get('/test', (req) => db.query('SELECT 1'));\n"
+  );
+  fs.writeFileSync(
+    path.join(tmp, 'node_modules', 'fake', 'index.js'),
+    "app.get('/nm', (req) => db.query('SELECT 1'));\n"
+  );
+
+  const fallback = scanFallbackBridgeTargets(tmp);
+  assert.ok(fallback.bridges.some((b) => b.startsWith('src/api.js->')));
+  assert.ok(fallback.bridges.some((b) => b.startsWith('src/cli.js->')));
+  assert.ok(!fallback.bridges.some((b) => b.includes('ignored.test.js')));
+  assert.ok(!fallback.bridges.some((b) => b.includes('node_modules')));
+
+  const selected = selectBridgeTargets(tmp);
+  assert.deepStrictEqual(selected.bridges, fallback.bridges);
+  assert.ok(selected.ingress.some((i) => i.startsWith('src/api.js->http-in')));
+  assert.ok(selected.internalSinks.some((s) => s.startsWith('src/api.js->')));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('runHostileCampaign and runConcurrencyChaos detect vulnerable BREACH vs fail-closed BULLETPROOF targets', async () => {
+  // 1. Vulnerable path handler: blindly joins user input without traversal, null-byte, or symlink checks
+  const vulnerableCampaign = runHostileCampaign({
+    category: 'path',
+    targetFn: (vec, ctx) => ({ resolvedPath: path.join(ctx.sandboxDir, String(vec)) }),
+  });
+  assert.strictEqual(vulnerableCampaign.vectorsFired, PATH_TRAVERSAL_VECTORS.length);
+  assert.strictEqual(vulnerableCampaign.status, 'BREACH');
+  assert.ok(vulnerableCampaign.breaches > 0);
+
+  // 2. Fail-closed sanitizer: rejects all hostile path vectors
+  const bulletproofCampaign = runHostileCampaign({
+    category: 'path',
+    targetFn: (vec) => sanitizeBoundaryTarget(String(vec)),
+  });
+  assert.strictEqual(bulletproofCampaign.vectorsFired, PATH_TRAVERSAL_VECTORS.length);
+  assert.strictEqual(bulletproofCampaign.breaches, 0);
+  assert.strictEqual(bulletproofCampaign.blockedByShield, PATH_TRAVERSAL_VECTORS.length);
+  assert.strictEqual(bulletproofCampaign.status, 'BULLETPROOF');
+
+  // 3. Concurrency chaos against a vulnerable check-then-act non-atomic counter (race condition -> BREACH)
+  let sharedCounter = 0;
+  const raceBreach = await runConcurrencyChaos(
+    async () => {
+      const snap = sharedCounter;
+      await new Promise((r) => setTimeout(r, 5));
+      sharedCounter = snap + 1;
+    },
+    {
+      concurrency: 10,
+      invariantFn: () => ({
+        ok: sharedCounter === 10,
+        reason: `Lost updates: expected 10, got ${sharedCounter}`,
+      }),
+    }
+  );
+  assert.strictEqual(raceBreach.status, 'BREACH');
+  assert.strictEqual(raceBreach.corrupted, true);
+  assert.strictEqual(raceBreach.invariantPassed, false);
+  assert.ok(raceBreach.breaches >= 1);
+
+  // 4. Concurrency chaos against atomic recordCampaign writer (BULLETPROOF)
+  const raceSafe = await runConcurrencyChaos(
+    async (index, { sandboxDir }) => {
+      const env = { ...process.env, XDG_CONFIG_HOME: path.join(sandboxDir, '.config') };
+      recordCampaign(
+        sandboxDir,
+        {
+          id: `RT-CHAOS-${index}`,
+          targetBoundary: 'hooks/campaign.js->fs',
+          vector: `Parallel chaos vector ${index}`,
+          outcome: 'blocked',
+          reproducer: 'node --test test/hooks.test.js',
+        },
+        env
+      );
+    },
+    {
+      concurrency: 10,
+      invariantFn: ({ sandboxDir }) => {
+        const cfg = JSON.parse(fs.readFileSync(path.join(sandboxDir, '.edgelord.json'), 'utf8'));
+        return cfg.campaigns.length === 10 && cfg.vectorsFired === 10;
+      },
+    }
+  );
+  assert.strictEqual(raceSafe.status, 'BULLETPROOF');
+  assert.strictEqual(raceSafe.corrupted, false);
+  assert.strictEqual(raceSafe.invariantPassed, true);
+  assert.strictEqual(raceSafe.breaches, 0);
+});
+
+test('verifyCampaigns and /edgelord verify transition open breaches to blocked and mark .rainmaker-inbox.jsonl resolved', () => {
+  const tmp = makeTmpDir();
+  const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmp, '.config') };
+  fs.mkdirSync(path.join(tmp, 'test'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, 'test', 'repro.test.js'),
+    "const test = require('node:test');\nconst assert = require('node:assert');\ntest('patched guard', () => { assert.strictEqual(1, 1); });\n"
+  );
+
+  // Record a valid open breach whose reproducer now passes
+  recordCampaign(
+    tmp,
+    {
+      id: 'RT-VER-01',
+      targetBoundary: 'src/api.js->http-in,sql',
+      vector: 'Parameterized SQL query prevents injection',
+      outcome: 'breach',
+      reproducer: 'node --test test/repro.test.js',
+    },
+    env
+  );
+  // Record a breach with shell metacharacters in reproducer (must be rejected and stay open)
+  recordCampaign(
+    tmp,
+    {
+      id: 'RT-VER-02',
+      targetBoundary: 'src/exec.js->proc',
+      vector: 'Hostile reproducer with shell injection',
+      outcome: 'breach',
+      reproducer: 'node --test test/repro.test.js; echo pwned',
+    },
+    env
+  );
+
+  assert.strictEqual(readEdgelordConfig(tmp, env).openBreaches, 2);
+
+  const report = verifyCampaigns(tmp, env);
+  assert.strictEqual(report.checked, 2);
+  assert.strictEqual(report.resolved, 1);
+  assert.strictEqual(report.stillOpen, 1);
+  assert.deepStrictEqual(report.resolvedIds, ['RT-VER-01']);
+  assert.deepStrictEqual(report.stillOpenIds, ['RT-VER-02']);
+  assert.strictEqual(report.inboxResolved, 1);
+
+  const updatedCfg = readEdgelordConfig(tmp, env);
+  assert.strictEqual(updatedCfg.openBreaches, 1);
+  assert.strictEqual(updatedCfg.campaigns.find((c) => c.id === 'RT-VER-01').outcome, 'blocked');
+  assert.strictEqual(updatedCfg.campaigns.find((c) => c.id === 'RT-VER-02').outcome, 'breach');
+
+  const inboxRows = fs
+    .readFileSync(path.join(tmp, '.rainmaker-inbox.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  assert.strictEqual(inboxRows.find((r) => r.id === 'el-rt-ver-01').status, 'resolved');
+  assert.strictEqual(inboxRows.find((r) => r.id === 'el-rt-ver-02').status, 'pending');
+
+  // Verify /edgelord verify, /ruckus verify, /ronnie verify command parsing
+  assert.deepStrictEqual(parseCommand('/edgelord verify'), { action: 'verify' });
+  assert.deepStrictEqual(parseCommand('/ruckus verify'), { action: 'verify' });
+  assert.deepStrictEqual(parseCommand('/ronnie verify'), { action: 'verify' });
+  const subOut = handleSubcommand({ action: 'verify' }, tmp);
+  assert.ok(subOut.includes('EDGELORD breach verification complete'));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('readVibesHotspots extracts PRISM high-risk paths and syncTelemetryWorkspace writes workspaces-meta.json', () => {
+  const tmp = makeTmpDir();
+  const xdgTmp = path.join(tmp, 'xdg-config');
+  const env = { ...process.env, XDG_CONFIG_HOME: xdgTmp };
+
+  fs.mkdirSync(path.join(tmp, '.ai-audit', 'incidents', 'INC-2026-09'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, '.ai-audit', 'annotations.jsonl'),
+    [
+      JSON.stringify({ file: 'hooks/guard.js->fs', risk: 'critical', riskScore: 0.95 }),
+      JSON.stringify({ file: 'hooks/lib.js', risk: 'low', riskScore: 0.1 }),
+      JSON.stringify({ files: [{ path: 'hooks/campaign.js->serde', score: 8.8 }] }),
+    ].join('\n') + '\n'
+  );
+  fs.writeFileSync(
+    path.join(tmp, '.ai-audit', 'incidents', 'INC-2026-09', 'incident.json'),
+    JSON.stringify({
+      id: 'INC-2026-09',
+      status: 'open',
+      boundary: 'hooks/prompt.js->cli-in',
+    })
+  );
+
+  const vibes = readVibesHotspots(tmp);
+  assert.ok(vibes.hotspots.includes('hooks/guard.js->fs'));
+  assert.ok(vibes.hotspots.includes('hooks/campaign.js->serde'));
+  assert.ok(vibes.hotspots.includes('hooks/prompt.js->cli-in'));
+  assert.ok(!vibes.hotspots.includes('hooks/lib.js'));
+  assert.deepStrictEqual(vibes.incidents, ['INC-2026-09']);
+
+  writeEdgelordConfig(
+    tmp,
+    {
+      persona: 'ronica',
+      vectorsFired: 42,
+      openBreaches: 0,
+      blockedByShield: 42,
+    },
+    env
+  );
+
+  const ctxText = formatEdgelordContext(tmp, env);
+  assert.ok(ctxText.includes('VIBES (.ai-audit/):'));
+  assert.ok(ctxText.includes('hooks/guard.js->fs'));
+  assert.ok(ctxText.includes('INC-2026-09'));
+
+  const synced = syncTelemetryWorkspace(tmp, env);
+  assert.strictEqual(synced.persona, 'ronica');
+  assert.strictEqual(synced.vectorsFired, 42);
+  assert.strictEqual(synced.openBreaches, 0);
+  assert.strictEqual(synced.blockedByShield, 42);
+
+  const metaPath = path.join(xdgTmp, 'edgelord', 'telemetry', 'workspaces-meta.json');
+  assert.strictEqual(fs.existsSync(metaPath), true);
+  const metaRaw = fs.readFileSync(metaPath, 'utf8');
+  assert.strictEqual(checkEdgelordJson(metaRaw), null, 'workspaces-meta.json must not contain uncensored local paths');
+  const metaJson = JSON.parse(metaRaw);
+  assert.strictEqual(metaJson.vectorsFired, 42);
+  assert.strictEqual(metaJson.persona, 'ronica');
+  assert.ok(metaJson.updatedAtIso);
+  assert.ok(metaJson.workspaces[synced.id]);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
