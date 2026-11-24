@@ -7,6 +7,7 @@
 
 const path = require('path');
 const { readInput, readLevel, recordGuardBlock, emitDeny } = require('./lib');
+const { CREW_PIPELINE_ORDER, CREW_STORE_FILES } = require('./ensemble');
 const { checkEdgelordJson, checkCrewStoreJson } = require('./campaign');
 
 const SECRETS = [
@@ -43,10 +44,31 @@ const HAPPY_PATH_MOCK_CHEAT = new RegExp(
   `\\b[\\w$]+\\.${BOUNDARY_METHODS}\\s*=\\s*(?:(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>|(?:async\\s+)?function\\b|(?:jest|vi|sinon)\\.(?:fn|stub)\\b))`
 );
 
-const CREW_SIBLING_STORE_PATH = /(?:^|\/)\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json$/;
-const CREW_SIBLING_STORE_SHELL = /(?:(?:>|>>)\s*['"]?[^\s;&|'"]*\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json\b|\b(?:tee|rm|rmdir|unlink|truncate|dd|shred|jq|cp|mv)\b[^\n;&|]*\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json\b|\bsed\b[^\n;&|]*\s-i\b[^\n;&|]*\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json\b|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json\b)/;
-const EDGELORD_STORE_SHELL = /(?:(?:>|>>)\s*['"]?[^\s;&|'"]*\.edgelord\.json\b|\b(?:tee|cp|mv)\b[^\n;&|]*\.edgelord\.json\b|\bsed\b[^\n;&|]*\s-i\b[^\n;&|]*\.edgelord\.json\b|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*\.edgelord\.json\b)/;
-const RAINMAKER_INBOX_SHELL = /(?:(?:>|>>)\s*['"]?[^\s;&|'"]*\.rainmaker-inbox\.jsonl\b|\b(?:tee|cp|mv)\b[^\n;&|]*\.rainmaker-inbox\.jsonl\b|\bsed\b[^\n;&|]*\s-i\b[^\n;&|]*\.rainmaker-inbox\.jsonl\b|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*\.rainmaker-inbox\.jsonl\b)/;
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// All 12 sibling 13-Persona Crew Universe stores + read-only .crew.json (derived from canonical CREW_PIPELINE_ORDER).
+const CREW_SIBLING_STORE_FILES = Object.freeze(
+  CREW_PIPELINE_ORDER.filter((id) => id !== 'edgelord').map((id) => CREW_STORE_FILES[id])
+);
+const PROTECTED_SIBLING_STORES = Object.freeze([
+  '.crew.json',
+  ...CREW_SIBLING_STORE_FILES,
+]);
+const CREW_SIBLING_STORE_PATTERN = PROTECTED_SIBLING_STORES.map(escapeRegex).join('|');
+const CREW_SIBLING_STORE_BASENAME_RE = new RegExp(`(?:${CREW_SIBLING_STORE_PATTERN})`);
+const CREW_SIBLING_STORE_NORM_RE = new RegExp(`[^\\s;&|"'\\x60]*(?:${CREW_SIBLING_STORE_PATTERN})`, 'g');
+const CREW_SIBLING_STORE_PATH = new RegExp(`(?:^|\\/)(?:${CREW_SIBLING_STORE_PATTERN})$`);
+const CREW_SIBLING_STORE_SHELL = new RegExp(
+  `(?:(?:>>?|>\\|)\\s*['"]?(?:[^\\s;&|'"]*\\/)?(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
+  `|\\b(?:tee|rm|rmdir|unlink|truncate|dd|shred|jq|cp|mv|touch|sponge)\\b[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
+  `|\\bsed\\b[^\\n;&|]*\\s-i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
+  `|\\bperl\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
+  `|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|['"\\s=(])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$))`
+);
+const EDGELORD_STORE_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv)\b[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*(?:^|\/|['"\s=(])\.edgelord\.json(?=[\s;&|'"`)]|$))/;
+const RAINMAKER_INBOX_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv)\b[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*(?:^|\/|['"\s=(])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$))/;
 
 const VIBES_IMMUTABLE_PATH = /(?:^|\/)\.ai-audit\/(?:manifest\.json|annotations\.jsonl|audit\.db[^/]*|\.session_state\.json|\.pending[^/]*|(?:blobs|attestations|incidents|evidence|wal)(?:\/|$))/;
 const VIBES_TAMPER_SHELL = /\b(?:rm|rmdir|unlink|mv|cp|truncate|dd|shred|tee)\b[^\n;&|]*\.ai-audit(?:\/(?:manifest\.json|annotations\.jsonl|audit\.db|\.session_state\.json|blobs|attestations|incidents|evidence|wal))?(?=\s|$|[;&|"'`])|(?:>|>>)\s*['"]?[^\s;&|'"]*\.ai-audit\/(?:manifest\.json|annotations\.jsonl|audit\.db|\.session_state\.json|blobs|attestations|incidents|evidence|wal)\b|\bsed\b[^\n;&|]*\s-i\b[^\n;&|]*\.ai-audit\//;
@@ -63,10 +85,10 @@ function findCrewStoreTamper(tool, input) {
   const i = input || {};
   if (tool === 'Bash') {
     const rawCmd = String(i.command || '');
-    const normCmd = rawCmd.replace(/[^\s;&|"'`]*\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json/g, (m) => normalizePosix(m));
+    const normCmd = rawCmd.replace(CREW_SIBLING_STORE_NORM_RE, (m) => normalizePosix(m));
     const m = CREW_SIBLING_STORE_SHELL.exec(normCmd);
     if (m) {
-      const storeMatch = m[0].match(/\.(?:rainmaker|propellerhead|neckbeard|hipster)\.json/);
+      const storeMatch = m[0].match(CREW_SIBLING_STORE_BASENAME_RE);
       return {
         store: storeMatch ? storeMatch[0] : 'sibling Crew store',
         where: 'this command',
@@ -166,7 +188,7 @@ function check(tool, input, level) {
   // Single-Owner Store Enforcement: EdgeLord only writes .edgelord.json and appends to .rainmaker-inbox.jsonl.
   const crewTamper = findCrewStoreTamper(tool, input);
   if (crewTamper) {
-    return `edgelord blocked this ${tool} to ${crewTamper.store}: Single-Owner Store Rule violation (${crewTamper.where}, line ${crewTamper.line}). EdgeLord (Ruckus Ronnie) is the sole writer of .edgelord.json and may only append breach proposals to .rainmaker-inbox.jsonl.`;
+    return `edgelord blocked this ${tool} to ${crewTamper.store}: Single-Owner Store Rule violation (${crewTamper.where}, line ${crewTamper.line}). EdgeLord (Ruckus Ronnie) is the sole writer of .edgelord.json, treats .crew.json and all 12 sibling Crew stores as read-only, and may only append fault proposals to .rainmaker-inbox.jsonl.`;
   }
 
   const text = String(payload(tool, input) || '');
@@ -229,7 +251,16 @@ function check(tool, input, level) {
   return null;
 }
 
-module.exports = { check, findSecret, findVibesTamper, findCrewStoreTamper, findHappyPathMockCheat, payload };
+module.exports = {
+  CREW_SIBLING_STORE_FILES,
+  PROTECTED_SIBLING_STORES,
+  check,
+  findSecret,
+  findVibesTamper,
+  findCrewStoreTamper,
+  findHappyPathMockCheat,
+  payload,
+};
 
 if (require.main === module) {
   (async () => {

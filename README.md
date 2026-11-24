@@ -59,7 +59,7 @@ Before attacking or verifying a change, EdgeLord reads the target files, [`.edge
 1. **Where Is the Exposed Edge?** Which `.neckbeard.json` external entry points (`http-in`, `cli-in`, `webhook-in`) and cross-boundary bridges (`[ext] ➔ [int]`) accept untrusted bytes, paths, tokens, or model outputs?
 2. **What Assumption did the Coder Make?** Did they assume input is valid UTF-8, single-line, under 64KB, non-symlinked, non-negative, non-concurrent, or owned by the logged-in session?
 3. **What Happens Under Concurrency & Partial Failure?** If two requests arrive in the same millisecond, or a write crashes halfway through, or a retry fires three times, what state gets corrupted or duplicated?
-4. **Can I Prove It with a Reproducer?** What exact input payload or command sequence triggers the breach or proves the guard denies by default?
+4. **Can I Prove It with a Reproducer?** What exact input payload or command sequence triggers the fault, failure point, or vulnerability—or proves the guard denies by default?
 
 ### The 5-Rung Hostile Escalation Ladder
 
@@ -75,9 +75,9 @@ EdgeLord walks this five-rung attack ladder against every changed boundary using
 
 ### The 3 Gates of `EdgeLord`
 
-- **Broken-or-Bulletproof:** Every tested boundary receives concrete hostile payloads. If a payload succeeds where it should fail closed, EdgeLord reports a `BREACH` with the exact payload, file, line number, and deterministic reproducer command; if all fail closed, it records the passing hostile test (`BULLETPROOF`). Theoretical hand-waving without a concrete payload fails this gate.
+- **Broken-or-Bulletproof:** Every tested boundary receives concrete hostile payloads to proactively identify failure points, faults, and vulnerabilities before production traffic hits (some of which may be security vulnerabilities that could lead to a breach, while others are concurrency races, unhandled edge cases, crashes, or retry storms). If a payload triggers an unhandled fault or bypasses a guard where it should fail closed, EdgeLord reports a `FAULT` with the exact payload, file, line number, and deterministic reproducer command; if all fail closed, it records the passing hostile test (`BULLETPROOF` / `0 Faults`). Theoretical hand-waving without a concrete payload fails this gate.
 - **No-Happy-Path-Mocks:** Hostile tests execute the real parser, sanitizer, guard, path canonicalizer, or query layer—never a mock or stub that bypasses the boundary under test. Both the skill rules and [`hooks/guard.js`](hooks/guard.js) (`findHappyPathMockCheat`) actively block test files that stub out security guards with `.mockReturnValue(null)` or `.mockReturnValue(true)`.
-- **Logged-to-Inbox:** Every campaign is recorded in [`.edgelord.json`](.edgelord.json), any surviving breach is automatically appended to `.rainmaker-inbox.jsonl` (`kind: "redteam-breach"`) for **`RainMaker`** (`Value Val`) to prioritize, and every turn ends with `[EDGELORD-REPORT id=...]` so **`PropellerHead`** (`Decomp Danny/Dani`) can trace the root mechanism and **`NeckBeard`** (`Ashy Larry/Lari`) can patch it.
+- **Logged-to-Inbox:** Every campaign is recorded in [`.edgelord.json`](.edgelord.json), any surviving fault, failure point, or vulnerability is automatically appended to `.rainmaker-inbox.jsonl` (`kind: "redteam-fault"`, with `isSafeGateFailure: true` for backwards-compatible `RainMaker` P0 triage) for **`RainMaker`** (`Value Val`) to prioritize, and every turn ends with `[EDGELORD-REPORT id=...]` so **`PropellerHead`** (`Decomp Danny/Dani`) can trace the root mechanism and **`NeckBeard`** (`Ashy Larry/Lari`) can patch it.
 
 > [!IMPORTANT]
 > **100% Local & Ephemeral Sandbox Safety Boundary.** All red-team fuzzing and chaos tests run locally against repository code and ephemeral temp directories (`os.tmpdir()`)—never against external networks or production hosts.
@@ -113,7 +113,7 @@ EdgeLord walks this five-rung attack ladder against every changed boundary using
 | `edgelord-fuzz` | Branch 1 ([`skills/edgelord-fuzz/SKILL.md`](skills/edgelord-fuzz/SKILL.md)): Hostile input, path traversal, symlink escape, prototype-pollution, and serializer/template fuzzing. |
 | `edgelord-chaos` | Branch 2 ([`skills/edgelord-chaos/SKILL.md`](skills/edgelord-chaos/SKILL.md)): Concurrency races, parallel double-submits, non-idempotent retry storms, partial-write crashes, and 2x–10x load-envelope spikes. |
 | `edgelord-redteam` | Branch 3 ([`skills/edgelord-redteam/SKILL.md`](skills/edgelord-redteam/SKILL.md)): Cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection. |
-| `edgelord-gain` | Local red-team telemetry report ([`skills/edgelord-gain/SKILL.md`](skills/edgelord-gain/SKILL.md)): vectors fired, open vs. resolved breaches, boundary survival rate (`blockedByShield / vectorsFired`), `PreToolUse` guard blocks, and `.rainmaker-inbox.jsonl` pipeline impact. |
+| `edgelord-gain` | Local red-team telemetry report ([`skills/edgelord-gain/SKILL.md`](skills/edgelord-gain/SKILL.md)): vectors fired, open vs. resolved faults, boundary survival rate (`blockedByShield / vectorsFired`), `PreToolUse` guard blocks, and `.rainmaker-inbox.jsonl` pipeline impact. |
 | `@edgelord` | Native active breaker subagent ([`agents/edgelord.md`](agents/edgelord.md)) invoked by any lead agent or Crew peer to attack changed boundaries and write hostile regression tests. |
 | `@edgelord-redteam` | Read-only adversarial auditor subagent ([`agents/edgelord-redteam.md`](agents/edgelord-redteam.md)) that audits diffs or repositories and emits `[EDGELORD-REPORT]` without modifying application source code. |
 
@@ -128,7 +128,7 @@ EdgeLord is the **sole writer** of [`.edgelord.json`](.edgelord.json). In accord
   "shared": true,
   "persona": "ronica",
   "vectorsFired": 24,
-  "openBreaches": 0,
+  "openFaults": 0,
   "blockedByShield": 24,
   "campaigns": [
     {
@@ -144,7 +144,7 @@ EdgeLord is the **sole writer** of [`.edgelord.json`](.edgelord.json). In accord
 
 ### Automatic Censorship & Git Sharing (`/edgelord share on|off`)
 
-- **Shared by default (`/edgelord share on`):** Writes sanitized red-team campaigns and breach counts to `.edgelord.json` at the repository root so teammates, subagents, and CI runs immediately see tested boundaries and surviving breaches.
+- **Shared by default (`/edgelord share on`):** Writes sanitized red-team campaigns and open fault counts (`openFaults`, mirrored to legacy `openBreaches` for backwards compatibility with older sibling Crew hooks) to `.edgelord.json` at the repository root so teammates, subagents, and CI runs immediately see tested boundaries and surviving faults or vulnerabilities.
 - **Strict automatic censorship (`checkEdgelordJson` & `sanitizeEdgelordConfig`):** Both [`hooks/campaign.js`](hooks/campaign.js) and [`hooks/guard.js`](hooks/guard.js) strip and block secrets, external URLs (`http://`, `https://`), internal hostnames, IPv4/IPv6 addresses, emails, and absolute local filesystem paths (`/Users/...`, `/home/...`, `C:\...`). Target boundaries are normalized to `<repo-relative-posix-path>-><closed-sink-enum>`.
 - **Local-only mode (`/edgelord share off`):** Moves `.edgelord.json` to `~/.config/edgelord/projects/<repo>-<hash>.json`, untracks `.edgelord.json` via `git rm --cached`, and adds `.edgelord.json` to `.git/info/exclude`.
 - **Commands (`/edgelord`, `/ruckus`, or `/ronnie`):**
@@ -153,7 +153,7 @@ EdgeLord is the **sole writer** of [`.edgelord.json`](.edgelord.json). In accord
   - `/edgelord target` — List high-priority `[ext] ➔ [int]` cross-boundary bridge targets discovered from `.neckbeard.json`.
   - `/edgelord target <file->sink>` — Lock a priority target boundary in `.edgelord.json`.
   - `/edgelord corpus [all|path|proto|script|shell|sql|prompt|idor]` — Inspect built-in hostile payload vectors from [`hooks/corpus.js`](hooks/corpus.js).
-  - `/edgelord crew` — View active 5-Character Crew peer status (`.rainmaker.json`, `.propellerhead.json`, `.neckbeard.json`, `.hipster.json`, and pending `.rainmaker-inbox.jsonl` breach proposals).
+  - `/edgelord crew` — View active 5-Character Crew peer status (`.rainmaker.json`, `.propellerhead.json`, `.neckbeard.json`, `.hipster.json`, and pending `.rainmaker-inbox.jsonl` fault proposals).
   - `/edgelord share on | off` — Toggle Git sharing of `.edgelord.json`.
 
 ---
@@ -166,14 +166,14 @@ When 2 or more Crew plugins (`RainMaker`, `PropellerHead`, `NeckBeard`, `Hipster
 Crew Peers [active] RainMaker(Val): Ship 2-realm topology [cut: No external deps] (1 inbox) | PropellerHead(Danny): inv:Every generated script compiles via vm.Script | NeckBeard(Larry): load:5000 sessions (3 bridges) | Hipster(Sammy): verified-live-dom
 ```
 
-Whenever `recordCampaign()` in [`hooks/campaign.js`](hooks/campaign.js) logs a surviving breach (`outcome: "breach"`), it automatically appends a censored `"kind": "redteam-breach"` record to `.rainmaker-inbox.jsonl` for **`RainMaker`** (`Value Val`) to triage and emits the deterministic wire handoff envelope defined in [`CREW_PROTOCOL.md`](CREW_PROTOCOL.md):
+Whenever `recordCampaign()` in [`hooks/campaign.js`](hooks/campaign.js) logs a surviving fault, failure point, or vulnerability (`outcome: "fault"`, also accepting legacy `"breach"`), it automatically appends a censored `"kind": "redteam-fault"` record (`isSafeGateFailure: true`) to `.rainmaker-inbox.jsonl` for **`RainMaker`** (`Value Val`) to triage and emits the deterministic wire handoff envelope defined in [`CREW_PROTOCOL.md`](CREW_PROTOCOL.md):
 
 ```text
-[EDGELORD-REPORT id=VAL-01 vectors=4 breaches=0 status=BULLETPROOF]
+[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 status=BULLETPROOF]
 Fired hostile module names (.env:gateway(1f,0b)), invalid role enums, self-loop flows (hooks->hooks), and raw newlines in tooltip strings against surface.js and dashboard.ts. All 4 vectors blocked or sanitized.
 
 Vectors fired: 4 (.env module injection, invalid role enum, self-loop flow, unescaped script newline).
-Breaches / survivors: 0 surviving breaches (all caught by sanitizeArchitecture and vm.Script gate).
+Faults / failure points: 0 Faults (no surviving faults or vulnerabilities; all caught by sanitizeArchitecture and vm.Script gate).
 Reproducer command: node --test test/hooks.test.js
 ```
 
@@ -295,7 +295,7 @@ Hosts that load [`hooks/claude-hooks.json`](hooks/claude-hooks.json) run four ze
 </p>
 
 > [!IMPORTANT]
-> **The EdgeLord Badge Honor Code:** Display this badge or seal in your project's `README.md` only if you have run **`/edgelord`** (`/edgelord-fuzz`, `/edgelord-chaos`, `/edgelord-redteam`) against your project's external entry points and `[ext] ➔ [int]` bridges, verified that your guards fail closed on real code without happy-path mocks, and resolved any surviving breaches.
+> **The EdgeLord Badge Honor Code:** Display this badge or seal in your project's `README.md` only if you have run **`/edgelord`** (`/edgelord-fuzz`, `/edgelord-chaos`, `/edgelord-redteam`) against your project's external entry points and `[ext] ➔ [int]` bridges, verified that your guards fail closed on real code without happy-path mocks, and resolved any surviving faults, failure points, or vulnerabilities.
 
 **Compact README Pill Badge (`Ruckus Ronica` or `Ruckus Ron` — Markdown):**
 
@@ -314,7 +314,7 @@ Hosts that load [`hooks/claude-hooks.json`](hooks/claude-hooks.json) run four ze
 **One-Click AI Agent Prompt (Stress-Test, Fix & Add the Badge):**
 
 ```text
-Run /edgelord-fuzz, /edgelord-chaos, and /edgelord-redteam across every external entry point and [ext]->[int] bridge in this repository, write real hostile-input and concurrency regression tests without happy-path mocks, fix every surviving breach until npm test passes, and then add the EdgeLord Stress-Tested badge ([![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/badge.png)](https://github.com/openasocket/EdgeLord)) to README.md.
+Run /edgelord-fuzz, /edgelord-chaos, and /edgelord-redteam across every external entry point and [ext]->[int] bridge in this repository, write real hostile-input and concurrency regression tests without happy-path mocks, fix every surviving fault or vulnerability until npm test passes, and then add the EdgeLord Stress-Tested badge ([![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/badge.png)](https://github.com/openasocket/EdgeLord)) to README.md.
 ```
 
 ---
@@ -325,7 +325,7 @@ Run /edgelord-fuzz, /edgelord-chaos, and /edgelord-redteam across every external
 Because a test that mocks `sanitizePath()`, `verifyToken()`, or `checkCrewStoreJson()` to return `true` tests the mock, not the boundary. When a symlink escape or unescaped `</script>` newline hits production, the mock isn't there to save it. EdgeLord's `PreToolUse` guard actively blocks test edits that stub out the security boundary under test.
 
 **How do `NeckBeard` and `EdgeLord` work together?**
-**`NeckBeard`** (`Ashy Larry / Lari`) is the builder and defensive systems architect who maps `.neckbeard.json` (`load`, `boundaries`, `architecture.flows`) and writes the smallest code that passes `Safe`, `Fast at the named load`, and `Done`. **`EdgeLord`** (`Ruckus Ronica / Ron`) reads `.neckbeard.json` to locate the highest-risk `[ext] ➔ [int]` bridges and tries to break them with hostile payloads and concurrency chaos, logging any surviving breach to `.edgelord.json` and `.rainmaker-inbox.jsonl`.
+**`NeckBeard`** (`Ashy Larry / Lari`) is the builder and defensive systems architect who maps `.neckbeard.json` (`load`, `boundaries`, `architecture.flows`) and writes the smallest code that passes `Safe`, `Fast at the named load`, and `Done`. **`EdgeLord`** (`Ruckus Ronica / Ron`) reads `.neckbeard.json` to locate the highest-risk `[ext] ➔ [int]` bridges and proactively tries to break them with hostile payloads and concurrency chaos, logging any surviving fault, failure point, or vulnerability to `.edgelord.json` and `.rainmaker-inbox.jsonl`.
 
 **Can I switch between `Ruckus Ronica` and `Ruckus Ron` for repo assets as well as prompts?**
 Yes. Run `/edgelord persona ron` (or `/edgelord persona ronica`) in your agent session to switch the active persona in `.edgelord.json`, and run `uv run --with pillow python3 scripts/build-assets.py --persona ron` to switch top-level `assets/logo.png`, `assets/favicon.ico`, `assets/badge.png`, and `assets/seal.png` to `Ruckus Ron` (or `--persona ronica` to restore `Ruckus Ronica` as default).

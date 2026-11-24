@@ -1,4 +1,4 @@
-# EdgeLord Hardening Phase 1: Self-Breach Patches & Atomic Store Guarantees
+# EdgeLord Hardening Phase 1: Self-Fault Patches & Atomic Store Guarantees
 
 <!-- MAESTRO:MODEL tier="high" effort="high" reason="Security guard regex hardening, atomic filesystem concurrency, and hostile red-team test construction require high precision to avoid false positives or regressions." -->
 
@@ -12,7 +12,7 @@
   - Update `writeEdgelordConfig()` in `hooks/campaign.js` to write to an atomic process/nonce temp file (`${targetFile}.${process.pid}.${Date.now()}.tmp`) and atomically `fs.renameSync` into place for both shared (`.edgelord.json`) and local (`~/.config/edgelord/projects/`) stores.
   - Update `recordGuardBlock()` in `hooks/lib.js` to write `guard-stats.json` via an atomic temp file + `fs.renameSync` so concurrent hook invocations never leave a truncated JSON file.
 
-- [x] Add hostile regression tests for Phase 1 self-breach patches in `test/hooks.test.js` and run `npm test`:
+- [x] Add hostile regression tests for Phase 1 self-fault patches in `test/hooks.test.js` and run `npm test`:
   - Add test cases in `test/hooks.test.js` verifying that `hooks/guard.js` blocks `Bash` redirects (`echo '{}' > .rainmaker.json`, `sed -i 's/a/b/' .neckbeard.json`) and `NotebookEdit` against sibling Crew stores.
   - Add test cases in `test/hooks.test.js` verifying that `checkEdgelordJson` and `sanitizeEdgelordConfig` block and redact IPv6 addresses (`[::1]`, `fe80::1`), database/service URIs (`postgres://user:pass@db/prod`, `redis://cache:6379`), and UNC paths (`\\\\corp-fs\\secrets\\key.pem`).
   - Add test cases in `test/hooks.test.js` verifying that `findHappyPathMockCheat` catches `.mockImplementation(() => null)` and direct guard method reassignment in test files, and that 10 concurrent `recordCampaign()` calls in `os.tmpdir()` produce valid, uncorrupted JSON in `.edgelord.json`.

@@ -30,6 +30,7 @@ const {
   runConcurrencyChaos,
 } = require('../hooks/corpus');
 const {
+  CREW_PEER_FILES,
   checkEdgelordJson,
   checkCrewStoreJson,
   sanitizeBoundaryTarget,
@@ -38,6 +39,8 @@ const {
   writeEdgelordConfig,
   scanFallbackBridgeTargets,
   selectBridgeTargets,
+  appendRainmakerInboxFault,
+  appendRainmakerInboxBreach,
   recordCampaign,
   verifyCampaigns,
   readVibesHotspots,
@@ -46,9 +49,22 @@ const {
   formatCrewContext,
   formatEdgelordContext,
 } = require('../hooks/campaign');
-const { check, findVibesTamper, findCrewStoreTamper, findHappyPathMockCheat } = require('../hooks/guard');
+const {
+  CREW_SIBLING_STORE_FILES,
+  PROTECTED_SIBLING_STORES,
+  check,
+  findVibesTamper,
+  findCrewStoreTamper,
+  findHappyPathMockCheat,
+} = require('../hooks/guard');
 const { parseCommand, handleSubcommand } = require('../hooks/prompt');
-const { detectCrewEnsemble, formatEnsembleRules } = require('../hooks/ensemble');
+const {
+  CREW_PIPELINE_ORDER,
+  CREW_STORE_FILES,
+  getHomeDir,
+  detectCrewEnsemble,
+  formatEnsembleRules,
+} = require('../hooks/ensemble');
 const { mergeGrokEnabledPluginsToml, syncAllHarnesses } = require('../scripts/install-all');
 
 function makeTmpDir() {
@@ -106,7 +122,7 @@ test('hostile payload corpus covers all 5 Escalation Ladder rungs and load-spike
 
 test('strict censorship of .edgelord.json and .rainmaker-inbox.jsonl', () => {
   assert.strictEqual(
-    checkEdgelordJson(JSON.stringify({ shared: true, persona: 'ron', vectorsFired: 4, openBreaches: 0, campaigns: [] })),
+    checkEdgelordJson(JSON.stringify({ shared: true, persona: 'ron', vectorsFired: 4, openFaults: 0, openBreaches: 0, campaigns: [] })),
     null
   );
   assert.match(
@@ -122,6 +138,7 @@ test('strict censorship of .edgelord.json and .rainmaker-inbox.jsonl', () => {
     /sensitive value or absolute path\/URL/
   );
 
+  // Canonical fault outcome + backwards-compatible legacy 'breach' outcome & openBreaches mirror
   const sanitized = sanitizeEdgelordConfig({
     shared: true,
     persona: 'ronica',
@@ -131,6 +148,13 @@ test('strict censorship of .edgelord.json and .rainmaker-inbox.jsonl', () => {
         id: 'RT-99',
         targetBoundary: 'hooks/campaign.js->fs,unknownsink',
         vector: 'Tested https://secret.corp/api and 192.168.1.50 leak',
+        outcome: 'fault',
+        reproducer: 'node --test test/hooks.test.js',
+      },
+      {
+        id: 'RT-98',
+        targetBoundary: 'hooks/guard.js->fs',
+        vector: 'Legacy outcome alias normalizes to fault',
         outcome: 'breach',
         reproducer: 'node --test test/hooks.test.js',
       },
@@ -138,12 +162,24 @@ test('strict censorship of .edgelord.json and .rainmaker-inbox.jsonl', () => {
   });
   assert.strictEqual(sanitized.persona, 'ronica');
   assert.strictEqual(sanitized.campaigns[0].targetBoundary, 'hooks/campaign.js->fs');
+  assert.strictEqual(sanitized.campaigns[0].outcome, 'fault');
+  assert.strictEqual(sanitized.campaigns[1].outcome, 'fault');
   assert.ok(!sanitized.campaigns[0].vector.includes('https://'));
   assert.ok(!sanitized.campaigns[0].vector.includes('192.168.1.50'));
-  assert.strictEqual(sanitized.openBreaches, 1);
+  assert.strictEqual(sanitized.openFaults, 2);
+  assert.strictEqual(sanitized.openBreaches, 2);
+
+  // Legacy-only openBreaches input populates both openFaults and openBreaches
+  const legacyOnly = sanitizeEdgelordConfig({ shared: true, persona: 'ron', vectorsFired: 3, openBreaches: 2, campaigns: [] });
+  assert.strictEqual(legacyOnly.openFaults, 2);
+  assert.strictEqual(legacyOnly.openBreaches, 2);
 
   assert.strictEqual(
-    checkCrewStoreJson('{"id":"el-1","from":"edgelord","kind":"redteam-breach","summary":"clean"}\n', '.rainmaker-inbox.jsonl'),
+    checkCrewStoreJson('{"id":"el-1","from":"edgelord","kind":"redteam-fault","summary":"clean"}\n', '.rainmaker-inbox.jsonl'),
+    null
+  );
+  assert.strictEqual(
+    checkCrewStoreJson('{"id":"el-2","from":"edgelord","kind":"redteam-breach","summary":"legacy clean"}\n', '.rainmaker-inbox.jsonl'),
     null
   );
   assert.match(
@@ -224,9 +260,11 @@ test('selectBridgeTargets identifies [ext]->[int] cross-boundary bridges from .n
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('recordCampaign logs breaches to .edgelord.json and appends to .rainmaker-inbox.jsonl for RainMaker', () => {
+test('recordCampaign logs faults to .edgelord.json and appends to .rainmaker-inbox.jsonl for RainMaker', () => {
   const tmp = makeTmpDir();
   const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmp, '.config') };
+
+  assert.strictEqual(appendRainmakerInboxBreach, appendRainmakerInboxFault);
 
   // Record a blocked vector first
   const afterBlocked = recordCampaign(
@@ -242,32 +280,35 @@ test('recordCampaign logs breaches to .edgelord.json and appends to .rainmaker-i
     env
   );
   assert.strictEqual(afterBlocked.vectorsFired, 4);
+  assert.strictEqual(afterBlocked.openFaults, 0);
   assert.strictEqual(afterBlocked.openBreaches, 0);
   assert.strictEqual(afterBlocked.blockedByShield, 4);
   assert.strictEqual(fs.existsSync(path.join(tmp, '.rainmaker-inbox.jsonl')), false);
 
-  // Record a surviving breach -> must update .edgelord.json AND append to .rainmaker-inbox.jsonl
+  // Record a surviving fault -> must update .edgelord.json AND append to .rainmaker-inbox.jsonl
   writeEdgelordConfig(tmp, { persona: 'ronica' }, env);
-  const afterBreach = recordCampaign(
+  const afterFault = recordCampaign(
     tmp,
     {
       id: 'RT-02',
       targetBoundary: 'hooks/surface.js->fs',
       vector: 'sanitizeArchitecture allowed self-loop hooks->hooks',
-      outcome: 'breach',
+      outcome: 'fault',
       ePatch: '10m (4 LOC)',
       reproducer: 'node --test test/hooks.test.js',
     },
     env
   );
-  assert.strictEqual(afterBreach.openBreaches, 1);
-  assert.strictEqual(afterBreach.vectorsFired, 5);
+  assert.strictEqual(afterFault.openFaults, 1);
+  assert.strictEqual(afterFault.openBreaches, 1);
+  assert.strictEqual(afterFault.vectorsFired, 5);
 
   const inboxRaw = fs.readFileSync(path.join(tmp, '.rainmaker-inbox.jsonl'), 'utf8').trim();
   const inboxEntry = JSON.parse(inboxRaw);
   assert.strictEqual(inboxEntry.from, 'edgelord');
   assert.strictEqual(inboxEntry.persona, 'Ruckus Ronica');
-  assert.strictEqual(inboxEntry.kind, 'redteam-breach');
+  assert.strictEqual(inboxEntry.kind, 'redteam-fault');
+  assert.strictEqual(inboxEntry.isSafeGateFailure, true);
   assert.strictEqual(inboxEntry.boundary, 'hooks/surface.js->fs');
   assert.strictEqual(inboxEntry.status, 'pending');
 
@@ -276,6 +317,7 @@ test('recordCampaign logs breaches to .edgelord.json and appends to .rainmaker-i
   assert.strictEqual(fs.existsSync(path.join(tmp, '.edgelord.json')), false);
   const localLoaded = readEdgelordConfig(tmp, env);
   assert.strictEqual(localLoaded.shared, false);
+  assert.strictEqual(localLoaded.openFaults, 1);
   assert.strictEqual(localLoaded.openBreaches, 1);
 
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -526,15 +568,26 @@ test('selectBridgeTargets falls back to scanFallbackBridgeTargets when .neckbear
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('runHostileCampaign and runConcurrencyChaos detect vulnerable BREACH vs fail-closed BULLETPROOF targets', async () => {
+test('runHostileCampaign and runConcurrencyChaos detect vulnerable FAULT vs fail-closed BULLETPROOF targets', async () => {
   // 1. Vulnerable path handler: blindly joins user input without traversal, null-byte, or symlink checks
   const vulnerableCampaign = runHostileCampaign({
     category: 'path',
     targetFn: (vec, ctx) => ({ resolvedPath: path.join(ctx.sandboxDir, String(vec)) }),
   });
   assert.strictEqual(vulnerableCampaign.vectorsFired, PATH_TRAVERSAL_VECTORS.length);
-  assert.strictEqual(vulnerableCampaign.status, 'BREACH');
-  assert.ok(vulnerableCampaign.breaches > 0);
+  assert.strictEqual(vulnerableCampaign.status, 'FAULT');
+  assert.ok(vulnerableCampaign.faults > 0);
+  assert.strictEqual(vulnerableCampaign.breaches, vulnerableCampaign.faults);
+  assert.strictEqual(vulnerableCampaign.results[0].outcome, 'fault');
+
+  // 1b. Backwards-compatible legacy isBreach predicate still works
+  const legacyPredicateCampaign = runHostileCampaign({
+    vectors: ['bad'],
+    targetFn: () => 'ok',
+    isBreach: (val) => val === 'ok',
+  });
+  assert.strictEqual(legacyPredicateCampaign.status, 'FAULT');
+  assert.strictEqual(legacyPredicateCampaign.faults, 1);
 
   // 2. Fail-closed sanitizer: rejects all hostile path vectors
   const bulletproofCampaign = runHostileCampaign({
@@ -542,13 +595,14 @@ test('runHostileCampaign and runConcurrencyChaos detect vulnerable BREACH vs fai
     targetFn: (vec) => sanitizeBoundaryTarget(String(vec)),
   });
   assert.strictEqual(bulletproofCampaign.vectorsFired, PATH_TRAVERSAL_VECTORS.length);
+  assert.strictEqual(bulletproofCampaign.faults, 0);
   assert.strictEqual(bulletproofCampaign.breaches, 0);
   assert.strictEqual(bulletproofCampaign.blockedByShield, PATH_TRAVERSAL_VECTORS.length);
   assert.strictEqual(bulletproofCampaign.status, 'BULLETPROOF');
 
-  // 3. Concurrency chaos against a vulnerable check-then-act non-atomic counter (race condition -> BREACH)
+  // 3. Concurrency chaos against a vulnerable check-then-act non-atomic counter (race condition -> FAULT)
   let sharedCounter = 0;
-  const raceBreach = await runConcurrencyChaos(
+  const raceFault = await runConcurrencyChaos(
     async () => {
       const snap = sharedCounter;
       await new Promise((r) => setTimeout(r, 5));
@@ -562,10 +616,11 @@ test('runHostileCampaign and runConcurrencyChaos detect vulnerable BREACH vs fai
       }),
     }
   );
-  assert.strictEqual(raceBreach.status, 'BREACH');
-  assert.strictEqual(raceBreach.corrupted, true);
-  assert.strictEqual(raceBreach.invariantPassed, false);
-  assert.ok(raceBreach.breaches >= 1);
+  assert.strictEqual(raceFault.status, 'FAULT');
+  assert.strictEqual(raceFault.corrupted, true);
+  assert.strictEqual(raceFault.invariantPassed, false);
+  assert.ok(raceFault.faults >= 1);
+  assert.strictEqual(raceFault.breaches, raceFault.faults);
 
   // 4. Concurrency chaos against atomic recordCampaign writer (BULLETPROOF)
   const raceSafe = await runConcurrencyChaos(
@@ -594,10 +649,11 @@ test('runHostileCampaign and runConcurrencyChaos detect vulnerable BREACH vs fai
   assert.strictEqual(raceSafe.status, 'BULLETPROOF');
   assert.strictEqual(raceSafe.corrupted, false);
   assert.strictEqual(raceSafe.invariantPassed, true);
+  assert.strictEqual(raceSafe.faults, 0);
   assert.strictEqual(raceSafe.breaches, 0);
 });
 
-test('verifyCampaigns and /edgelord verify transition open breaches to blocked and mark .rainmaker-inbox.jsonl resolved', () => {
+test('verifyCampaigns and /edgelord verify transition open faults (including legacy breach entries) to blocked and mark .rainmaker-inbox.jsonl resolved', () => {
   const tmp = makeTmpDir();
   const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmp, '.config') };
   fs.mkdirSync(path.join(tmp, 'test'), { recursive: true });
@@ -606,19 +662,19 @@ test('verifyCampaigns and /edgelord verify transition open breaches to blocked a
     "const test = require('node:test');\nconst assert = require('node:assert');\ntest('patched guard', () => { assert.strictEqual(1, 1); });\n"
   );
 
-  // Record a valid open breach whose reproducer now passes
+  // Record a valid open fault whose reproducer now passes
   recordCampaign(
     tmp,
     {
       id: 'RT-VER-01',
       targetBoundary: 'src/api.js->http-in,sql',
       vector: 'Parameterized SQL query prevents injection',
-      outcome: 'breach',
+      outcome: 'fault',
       reproducer: 'node --test test/repro.test.js',
     },
     env
   );
-  // Record a breach with shell metacharacters in reproducer (must be rejected and stay open)
+  // Record a legacy 'breach' outcome with shell metacharacters in reproducer (must be normalized to fault, rejected, and stay open)
   recordCampaign(
     tmp,
     {
@@ -631,7 +687,9 @@ test('verifyCampaigns and /edgelord verify transition open breaches to blocked a
     env
   );
 
-  assert.strictEqual(readEdgelordConfig(tmp, env).openBreaches, 2);
+  const initialCfg = readEdgelordConfig(tmp, env);
+  assert.strictEqual(initialCfg.openFaults, 2);
+  assert.strictEqual(initialCfg.openBreaches, 2);
 
   const report = verifyCampaigns(tmp, env);
   assert.strictEqual(report.checked, 2);
@@ -640,11 +698,14 @@ test('verifyCampaigns and /edgelord verify transition open breaches to blocked a
   assert.deepStrictEqual(report.resolvedIds, ['RT-VER-01']);
   assert.deepStrictEqual(report.stillOpenIds, ['RT-VER-02']);
   assert.strictEqual(report.inboxResolved, 1);
+  assert.strictEqual(report.openFaults, 1);
+  assert.strictEqual(report.openBreaches, 1);
 
   const updatedCfg = readEdgelordConfig(tmp, env);
+  assert.strictEqual(updatedCfg.openFaults, 1);
   assert.strictEqual(updatedCfg.openBreaches, 1);
   assert.strictEqual(updatedCfg.campaigns.find((c) => c.id === 'RT-VER-01').outcome, 'blocked');
-  assert.strictEqual(updatedCfg.campaigns.find((c) => c.id === 'RT-VER-02').outcome, 'breach');
+  assert.strictEqual(updatedCfg.campaigns.find((c) => c.id === 'RT-VER-02').outcome, 'fault');
 
   const inboxRows = fs
     .readFileSync(path.join(tmp, '.rainmaker-inbox.jsonl'), 'utf8')
@@ -659,7 +720,8 @@ test('verifyCampaigns and /edgelord verify transition open breaches to blocked a
   assert.deepStrictEqual(parseCommand('/ruckus verify'), { action: 'verify' });
   assert.deepStrictEqual(parseCommand('/ronnie verify'), { action: 'verify' });
   const subOut = handleSubcommand({ action: 'verify' }, tmp);
-  assert.ok(subOut.includes('EDGELORD breach verification complete'));
+  assert.ok(subOut.includes('EDGELORD fault verification complete'));
+  assert.ok(subOut.includes('open fault(s)'));
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -699,7 +761,7 @@ test('readVibesHotspots extracts PRISM high-risk paths and syncTelemetryWorkspac
     {
       persona: 'ronica',
       vectorsFired: 42,
-      openBreaches: 0,
+      openFaults: 0,
       blockedByShield: 42,
     },
     env
@@ -709,10 +771,12 @@ test('readVibesHotspots extracts PRISM high-risk paths and syncTelemetryWorkspac
   assert.ok(ctxText.includes('VIBES (.ai-audit/):'));
   assert.ok(ctxText.includes('hooks/guard.js->fs'));
   assert.ok(ctxText.includes('INC-2026-09'));
+  assert.ok(ctxText.includes('0 open fault(s)'));
 
   const synced = syncTelemetryWorkspace(tmp, env);
   assert.strictEqual(synced.persona, 'ronica');
   assert.strictEqual(synced.vectorsFired, 42);
+  assert.strictEqual(synced.openFaults, 0);
   assert.strictEqual(synced.openBreaches, 0);
   assert.strictEqual(synced.blockedByShield, 42);
 
@@ -722,6 +786,8 @@ test('readVibesHotspots extracts PRISM high-risk paths and syncTelemetryWorkspac
   assert.strictEqual(checkEdgelordJson(metaRaw), null, 'workspaces-meta.json must not contain uncensored local paths');
   const metaJson = JSON.parse(metaRaw);
   assert.strictEqual(metaJson.vectorsFired, 42);
+  assert.strictEqual(metaJson.openFaults, 0);
+  assert.strictEqual(metaJson.openBreaches, 0);
   assert.strictEqual(metaJson.persona, 'ronica');
   assert.ok(metaJson.updatedAtIso);
   assert.ok(metaJson.workspaces[synced.id]);
@@ -736,28 +802,45 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
   fs.mkdirSync(soloHome, { recursive: true });
   fs.mkdirSync(soloCwd, { recursive: true });
 
+  const cleanBaseEnv = (home, stateDir) => {
+    const env = {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      EDGELORD_STATE_DIR: stateDir,
+    };
+    delete env.CREW_SOLO_PERSONA;
+    delete env.CLAUDE_CONFIG_DIR;
+    delete env.CODEX_HOME;
+    delete env.COPILOT_HOME;
+    return env;
+  };
+
   // 1. Pure Singleton: no sibling Crew plugins or stores -> emits exact solo rules & footer unchanged
-  const soloInfo = detectCrewEnsemble('edgelord', soloCwd, { HOME: soloHome });
+  const soloEnv = cleanBaseEnv(soloHome, path.join(tmp, 'state-solo'));
+  const soloInfo = detectCrewEnsemble('edgelord', soloCwd, soloEnv);
   assert.strictEqual(soloInfo.isEnsemble, false);
   assert.strictEqual(soloInfo.isEnsembleLeader, true);
   assert.deepStrictEqual(soloInfo.installedPeers, ['edgelord']);
 
   const soloRules = rules('full', 'ron');
   assert.strictEqual(formatEnsembleRules(soloRules, soloInfo), soloRules);
-  assert.ok(soloRules.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(soloRules.includes('End every reply with the vectors fired, the faults or failure points found, and the reproducer command.'));
 
   const soloSessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'solo-sess-1', cwd: soloCwd }),
-    env: { ...process.env, HOME: soloHome, XDG_CONFIG_HOME: path.join(soloHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-solo') },
+    env: soloEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
   assert.strictEqual(soloSessionRes.status, 0);
   const soloSessionCtx = JSON.parse(soloSessionRes.stdout).hookSpecificOutput.additionalContext;
-  assert.ok(soloSessionCtx.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(soloSessionCtx.includes('End every reply with the vectors fired, the faults or failure points found, and the reproducer command.'));
+  assert.ok(!soloSessionCtx.includes('[Crew Universe Ensemble Active:'));
   assert.ok(!soloSessionCtx.includes('[5-Character Crew Ensemble Active'));
 
-  // 2. Multi-Peer Ensemble: sibling neckbeard & rainmaker installed on harness + stores in cwd
+  // 2. Multi-Peer Ensemble: sibling neckbeard installed on harness + stores in cwd
   const ensHome = path.join(tmp, 'ens-home');
   const ensCwd = path.join(tmp, 'ens-repo');
   fs.mkdirSync(path.join(ensHome, '.claude'), { recursive: true });
@@ -767,9 +850,10 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
     JSON.stringify({ enabledPlugins: { 'neckbeard@neckbeard': true, 'edgelord@edgelord': true } })
   );
   fs.writeFileSync(path.join(ensCwd, '.neckbeard.json'), JSON.stringify({ shared: true, load: '500 rps' }));
-  fs.writeFileSync(path.join(ensCwd, '.edgelord.json'), JSON.stringify({ shared: true, persona: 'ron', vectorsFired: 3, openBreaches: 0, blockedByShield: 3, campaigns: [] }));
+  fs.writeFileSync(path.join(ensCwd, '.edgelord.json'), JSON.stringify({ shared: true, persona: 'ron', vectorsFired: 3, openFaults: 0, openBreaches: 0, blockedByShield: 3, campaigns: [] }));
 
-  const ensInfo = detectCrewEnsemble('edgelord', ensCwd, { HOME: ensHome });
+  const ensEnv = cleanBaseEnv(ensHome, path.join(tmp, 'state-ens'));
+  const ensInfo = detectCrewEnsemble('edgelord', ensCwd, ensEnv);
   assert.strictEqual(ensInfo.isEnsemble, true);
   assert.strictEqual(ensInfo.isEnsembleLeader, false);
   assert.strictEqual(ensInfo.leaderId, 'neckbeard');
@@ -777,11 +861,11 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
 
   const ensRules = formatEnsembleRules(soloRules, ensInfo);
   assert.ok(!ensRules.includes('End every reply with'));
-  assert.ok(ensRules.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(ensRules.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with the vectors fired, the faults or failure points found, and the reproducer command.'));
 
   const ensSessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
-    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ens') },
+    env: ensEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -792,7 +876,7 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
 
   const ensSubRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'subagent-start.js')], {
     input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
-    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ens') },
+    env: ensEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -802,21 +886,241 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
   assert.ok(!ensSubCtx.includes('Crew Peers [active]'));
 
   // 3. CREW_SOLO_PERSONA=edgelord overrides ensemble back to pure Singleton
-  const overrideInfo = detectCrewEnsemble('edgelord', ensCwd, { HOME: ensHome, CREW_SOLO_PERSONA: 'edgelord' });
+  const overrideEnv = { ...cleanBaseEnv(ensHome, path.join(tmp, 'state-ov')), CREW_SOLO_PERSONA: 'edgelord' };
+  const overrideInfo = detectCrewEnsemble('edgelord', ensCwd, overrideEnv);
   assert.strictEqual(overrideInfo.isEnsemble, false);
   assert.strictEqual(overrideInfo.isEnsembleLeader, true);
   assert.strictEqual(formatEnsembleRules(soloRules, overrideInfo), soloRules);
 
   const overrideRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'solo-override-1', cwd: ensCwd }),
-    env: { ...process.env, HOME: ensHome, XDG_CONFIG_HOME: path.join(ensHome, '.config'), EDGELORD_STATE_DIR: path.join(tmp, 'state-ov'), CREW_SOLO_PERSONA: 'edgelord' },
+    env: overrideEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
   assert.strictEqual(overrideRes.status, 0);
   const overrideCtx = JSON.parse(overrideRes.stdout).hookSpecificOutput.additionalContext;
-  assert.ok(overrideCtx.includes('End every reply with the vectors fired, the breaches or survivors, and the reproducer command.'));
+  assert.ok(overrideCtx.includes('End every reply with the vectors fired, the faults or failure points found, and the reproducer command.'));
   assert.ok(overrideCtx.includes('Crew Peers [active]'));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('13-persona canonical leader election (HeadHoncho ahead of RainMaker) and 8-expansion-persona coexistence across harnesses', () => {
+  const expectedOrder = [
+    'headhoncho',
+    'rainmaker',
+    'propellerhead',
+    'neckbeard',
+    'hipster',
+    'edgelord',
+    'infrasmith',
+    'storyteller',
+    'cloutchaser',
+    'userchamp',
+    'redline',
+    'measureup',
+    'dealmaker',
+  ];
+  assert.deepStrictEqual(CREW_PIPELINE_ORDER, expectedOrder);
+  assert.strictEqual(Object.keys(CREW_STORE_FILES).length, 13);
+  for (const id of expectedOrder) {
+    assert.strictEqual(CREW_STORE_FILES[id], `.${id}.json`);
+  }
+  assert.strictEqual(getHomeDir({ HOME: '/tmp/el-home' }), '/tmp/el-home');
+
+  const tmp = makeTmpDir();
+  const makeIsolatedEnv = (home, stateName) => {
+    const env = {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      EDGELORD_STATE_DIR: path.join(tmp, stateName),
+    };
+    delete env.CREW_SOLO_PERSONA;
+    delete env.CLAUDE_CONFIG_DIR;
+    delete env.CODEX_HOME;
+    delete env.COPILOT_HOME;
+    return env;
+  };
+
+  // Case A: HeadHoncho elects as Ensemble Leader ahead of RainMaker and EdgeLord (no split-brain)
+  const homeA = path.join(tmp, 'home-a');
+  const cwdA = path.join(tmp, 'cwd-a');
+  fs.mkdirSync(homeA, { recursive: true });
+  fs.mkdirSync(cwdA, { recursive: true });
+  fs.writeFileSync(path.join(cwdA, '.headhoncho.json'), JSON.stringify({ shared: true, mode: 'acting-ceo', decisions: [{ id: 'HH-1' }] }));
+  fs.writeFileSync(path.join(cwdA, '.rainmaker.json'), JSON.stringify({ shared: true, activeOutcome: 'Align 13-persona roster' }));
+  fs.writeFileSync(path.join(cwdA, '.edgelord.json'), JSON.stringify({ shared: true, persona: 'ronica', vectorsFired: 4, openFaults: 0, blockedByShield: 4, campaigns: [] }));
+
+  const envA = makeIsolatedEnv(homeA, 'state-a');
+  const hhView = detectCrewEnsemble('headhoncho', cwdA, envA);
+  const rmView = detectCrewEnsemble('rainmaker', cwdA, envA);
+  const elView = detectCrewEnsemble('edgelord', cwdA, envA);
+
+  assert.deepStrictEqual(hhView.installedPeers, ['headhoncho', 'rainmaker', 'edgelord']);
+  assert.strictEqual(hhView.leaderId, 'headhoncho');
+  assert.strictEqual(hhView.isEnsembleLeader, true);
+
+  assert.deepStrictEqual(rmView.installedPeers, ['headhoncho', 'rainmaker', 'edgelord']);
+  assert.strictEqual(rmView.leaderId, 'headhoncho');
+  assert.strictEqual(rmView.isEnsembleLeader, false);
+
+  assert.deepStrictEqual(elView.installedPeers, ['headhoncho', 'rainmaker', 'edgelord']);
+  assert.strictEqual(elView.leaderId, 'headhoncho');
+  assert.strictEqual(elView.isEnsembleLeader, false);
+
+  const sessionA = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'hh-lead-1', cwd: cwdA }),
+    env: envA,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(sessionA.status, 0);
+  const ctxA = JSON.parse(sessionA.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(!ctxA.includes('[Crew Universe Ensemble Active:'), 'Non-leader EdgeLord must not emit duplicate Ensemble banner when HeadHoncho leads');
+  assert.ok(!ctxA.includes('Crew Peers [active]'), 'Non-leader EdgeLord must not emit duplicate Crew Peers summary when HeadHoncho leads');
+  assert.ok(ctxA.includes('When acting as the lead specialist for this domain'));
+
+  // Case B: Coexistence with all 8 new personas across Claude, Codex, Copilot, Grok, Antigravity, Gemini, Pi, OpenCode & repo stores
+  // When HeadHoncho is explicitly disabled in Claude settings and Founding 1-4 are absent, EdgeLord elects as leader ahead of the 7 downstream expansion personas
+  const homeB = path.join(tmp, 'home-b');
+  const cwdB = path.join(tmp, 'cwd-b');
+  fs.mkdirSync(path.join(homeB, '.claude', 'plugins', 'marketplaces', 'headhoncho'), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeB, '.claude', 'settings.json'),
+    JSON.stringify({ enabledPlugins: { 'headhoncho@headhoncho': false } })
+  );
+  fs.mkdirSync(path.join(homeB, '.copilot', 'installed-plugins', 'infrasmith@infrasmith'), { recursive: true });
+  fs.mkdirSync(path.join(homeB, '.pi', 'agent', 'extensions'), { recursive: true });
+  fs.writeFileSync(path.join(homeB, '.pi', 'agent', 'extensions', 'storyteller.js'), '');
+  fs.mkdirSync(path.join(homeB, '.config', 'opencode', 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(homeB, '.config', 'opencode', 'plugins', 'cloutchaser.mjs'), '');
+  fs.mkdirSync(cwdB, { recursive: true });
+  fs.writeFileSync(path.join(cwdB, '.userchamp.json'), JSON.stringify({ reproVerified: true }));
+  fs.mkdirSync(path.join(homeB, '.gemini', 'config', 'plugins', 'redline'), { recursive: true });
+  fs.mkdirSync(path.join(homeB, '.gemini', 'extensions', 'measureup'), { recursive: true });
+  fs.mkdirSync(path.join(homeB, '.grok', 'installed-plugins', 'dealmaker-0.1.0'), { recursive: true });
+
+  const envB = makeIsolatedEnv(homeB, 'state-b');
+  const infoB = detectCrewEnsemble('edgelord', cwdB, envB);
+  assert.strictEqual(infoB.isEnsemble, true);
+  assert.strictEqual(infoB.leaderId, 'edgelord');
+  assert.strictEqual(infoB.isEnsembleLeader, true);
+  assert.deepStrictEqual(infoB.installedPeers, [
+    'edgelord',
+    'infrasmith',
+    'storyteller',
+    'cloutchaser',
+    'userchamp',
+    'redline',
+    'measureup',
+    'dealmaker',
+  ]);
+  assert.ok(!infoB.installedPeers.includes('headhoncho'), 'explicit false in Claude enabledPlugins must suppress headhoncho');
+
+  const sessionB = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'el-lead-1', cwd: cwdB }),
+    env: envB,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(sessionB.status, 0);
+  const ctxB = JSON.parse(sessionB.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(ctxB.includes('[Crew Universe Ensemble Active: edgelord -> infrasmith -> storyteller -> cloutchaser -> userchamp -> redline -> measureup -> dealmaker]'));
+  assert.ok(ctxB.includes('Governance: HeadHoncho'));
+  assert.ok(ctxB.includes('Ship & Run: InfraSmith, UserChamp, RedLine'));
+  assert.ok(ctxB.includes('Growth: StoryTeller, CloutChaser, MeasureUp, DealMaker'));
+  assert.ok(ctxB.includes('Crew Peers [active] UserChamp(Ray): repro=YES'));
+
+  // Case C: Enabling headhoncho via Claude cache alongside rainmaker + expansion peers elects headhoncho over rainmaker
+  fs.writeFileSync(
+    path.join(homeB, '.claude', 'settings.json'),
+    JSON.stringify({ enabledPlugins: { 'rainmaker@rainmaker': true } })
+  );
+  fs.mkdirSync(path.join(homeB, '.claude', 'plugins', 'cache', 'headhoncho'), { recursive: true });
+  const infoC = detectCrewEnsemble('rainmaker', cwdB, envB);
+  assert.strictEqual(infoC.leaderId, 'headhoncho');
+  assert.strictEqual(infoC.isEnsembleLeader, false);
+  assert.strictEqual(infoC.installedPeers[0], 'headhoncho');
+  assert.strictEqual(infoC.installedPeers[1], 'rainmaker');
+  assert.ok(infoC.installedPeers.includes('infrasmith') && infoC.installedPeers.includes('dealmaker'));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('13-persona sibling store guard (hooks/guard.js) and peer discovery (hooks/campaign.js) cover all 12 sibling stores + .crew.json', () => {
+  const expectedSiblingIds = CREW_PIPELINE_ORDER.filter((id) => id !== 'edgelord');
+  const expectedSiblingFiles = expectedSiblingIds.map((id) => `.${id}.json`);
+
+  assert.deepStrictEqual(CREW_SIBLING_STORE_FILES, expectedSiblingFiles);
+  assert.ok(PROTECTED_SIBLING_STORES.includes('.crew.json'));
+  for (const file of expectedSiblingFiles) {
+    assert.ok(PROTECTED_SIBLING_STORES.includes(file), `guard.js must protect ${file}`);
+  }
+  assert.ok(!PROTECTED_SIBLING_STORES.includes('.edgelord.json'), 'guard.js must not classify .edgelord.json as a sibling store');
+
+  // Hostile Write, traversal Write, NotebookEdit, and Bash mutation attempts against every protected store must fail closed
+  for (const storeFile of PROTECTED_SIBLING_STORES) {
+    assert.match(
+      check('Write', { file_path: storeFile, content: '{"shared":true}' }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Write to ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('Write', { file_path: `nested/../${storeFile}`, content: '{"shared":true}' }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Path-traversal Write to ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('NotebookEdit', { notebook_path: storeFile, new_source: '{}' }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `NotebookEdit to ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('Bash', { command: `echo '{}' > ${storeFile}` }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Bash redirect to ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('Bash', { command: `echo '{}' >| sub/../${storeFile}` }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Bash noclobber traversal redirect to ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('Bash', { command: `sed -i 's/a/b/' ${storeFile}` }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Bash sed -i against ${storeFile} must be blocked`
+    );
+    assert.match(
+      check('Bash', { command: `node -e "require('fs').writeFileSync('${storeFile}','{}')"` }, 'full'),
+      /Single-Owner Store Rule violation/,
+      `Bash node -e write to ${storeFile} must be blocked`
+    );
+  }
+
+  // Read-only commands and non-store filenames must not false-positive
+  assert.strictEqual(findCrewStoreTamper('Bash', { command: 'cat .headhoncho.json' }), null);
+  assert.strictEqual(findCrewStoreTamper('Bash', { command: "echo '{}' > not.headhoncho.json" }), null);
+  assert.strictEqual(findCrewStoreTamper('Write', { file_path: 'not.infrasmith.json', content: '{}' }), null);
+
+  // Campaign peer store awareness covers all 12 sibling personas
+  assert.deepStrictEqual(Object.keys(CREW_PEER_FILES), expectedSiblingIds);
+  const tmp = makeTmpDir();
+  fs.writeFileSync(path.join(tmp, '.headhoncho.json'), JSON.stringify({ mode: 'acting-ceo', decisions: [{ id: 'HH-1' }] }));
+  fs.writeFileSync(path.join(tmp, '.infrasmith.json'), JSON.stringify({ rollbackReady: true }));
+  fs.writeFileSync(path.join(tmp, '.redline.json'), JSON.stringify({ policyStatus: 'PASS' }));
+  fs.writeFileSync(path.join(tmp, '.dealmaker.json'), JSON.stringify({ pipelineStatus: 'Q4-ready' }));
+
+  const { peers } = readCrewPeerStores(tmp);
+  assert.ok(peers.headhoncho && peers.infrasmith && peers.redline && peers.dealmaker);
+  const summary = formatCrewContext(tmp);
+  assert.ok(summary.includes('HeadHoncho(Mike): mode=acting-ceo (1 decisions)'));
+  assert.ok(summary.includes('InfraSmith(Zack): rollback=OK'));
+  assert.ok(summary.includes('RedLine(Jules): policy=PASS'));
+  assert.ok(summary.includes('DealMaker(Quinn): Q4-ready'));
+  assert.ok(summary.length <= 240);
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });

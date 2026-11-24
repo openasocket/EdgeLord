@@ -1,6 +1,6 @@
 'use strict';
 // Single-owner .edgelord.json campaign store, cross-boundary bridge target selector from .neckbeard.json,
-// strict censorship guard, 5-Character Crew peer discovery, and .rainmaker-inbox.jsonl breach logger.
+// strict censorship guard, 5-Character Crew peer discovery, and .rainmaker-inbox.jsonl fault logger.
 
 const fs = require('fs');
 const os = require('os');
@@ -8,20 +8,25 @@ const path = require('path');
 const { createHash } = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
 const { normalizePersona, personaDisplayName, DEFAULT_PERSONA, configBase } = require('./lib');
+const { CREW_PIPELINE_ORDER, CREW_STORE_FILES } = require('./ensemble');
 
-const CREW_PEER_FILES = {
-  rainmaker: '.rainmaker.json',
-  propellerhead: '.propellerhead.json',
-  neckbeard: '.neckbeard.json',
-  hipster: '.hipster.json',
-};
+const CREW_PEER_FILES = Object.freeze(
+  CREW_PIPELINE_ORDER.reduce((acc, id) => {
+    if (id !== 'edgelord') acc[id] = CREW_STORE_FILES[id];
+    return acc;
+  }, {})
+);
 const RAINMAKER_INBOX_FILE = '.rainmaker-inbox.jsonl';
 const SAFE_PATH = /^[\w.@+\/-]+$/;
 const ALLOWED_SINKS = new Set([
   'http-in', 'cli-in', 'webhook-in', 'http-out', 'ci',
   'auth', 'sql', 'fs', 'proc', 'serde', 'crypto', 'env', 'ai',
 ]);
-const ALLOWED_OUTCOMES = new Set(['blocked', 'breach', 'verified', 'bulletproof']);
+const ALLOWED_OUTCOMES = new Set(['blocked', 'fault', 'breach', 'verified', 'bulletproof']);
+
+function isFaultOutcome(outcome) {
+  return outcome === 'fault' || outcome === 'breach';
+}
 
 const FALLBACK_SKIP_DIRS = new Set([
   'node_modules', '.git', 'test', 'tests', 'dist', 'build', 'coverage',
@@ -100,7 +105,12 @@ function sanitizeCampaignItem(item, idx = 0) {
   const vector = sanitizeText(String(item.vector || ''), 180);
   if (!vector) return null;
   const rawOutcome = String(item.outcome || 'blocked').trim().toLowerCase();
-  const outcome = ALLOWED_OUTCOMES.has(rawOutcome) ? (rawOutcome === 'bulletproof' || rawOutcome === 'verified' ? 'blocked' : rawOutcome) : 'blocked';
+  let outcome = 'blocked';
+  if (ALLOWED_OUTCOMES.has(rawOutcome)) {
+    if (rawOutcome === 'bulletproof' || rawOutcome === 'verified') outcome = 'blocked';
+    else if (rawOutcome === 'fault' || rawOutcome === 'breach') outcome = 'fault';
+    else outcome = rawOutcome;
+  }
   const reproducer = sanitizeText(String(item.reproducer || 'node --test test/*.test.js'), 120);
   return {
     id,
@@ -118,17 +128,21 @@ function sanitizeEdgelordConfig(cfg = {}) {
     const clean = sanitizeCampaignItem(rawCampaigns[i], i);
     if (clean) campaigns.push(clean);
   }
-  const breachCount = campaigns.filter((c) => c.outcome === 'breach').length;
+  const faultCount = campaigns.filter((c) => isFaultOutcome(c.outcome)).length;
   const blockedCount = campaigns.filter((c) => c.outcome === 'blocked').length;
   const toInt = (v, fallback) => {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
   };
+  const openFaults = cfg.openFaults !== undefined
+    ? toInt(cfg.openFaults, faultCount)
+    : (cfg.openBreaches !== undefined ? toInt(cfg.openBreaches, faultCount) : faultCount);
   const out = {
     shared: cfg.shared !== false,
     persona: normalizePersona(cfg.persona) || DEFAULT_PERSONA,
     vectorsFired: Math.max(campaigns.length, toInt(cfg.vectorsFired, campaigns.length)),
-    openBreaches: cfg.openBreaches !== undefined ? toInt(cfg.openBreaches, breachCount) : breachCount,
+    openFaults,
+    openBreaches: openFaults,
     blockedByShield: Math.max(blockedCount, toInt(cfg.blockedByShield, blockedCount)),
   };
   if (cfg.activeTarget) {
@@ -228,14 +242,19 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
     shared: true,
     persona: DEFAULT_PERSONA,
     vectorsFired: 0,
+    openFaults: 0,
     openBreaches: 0,
     blockedByShield: 0,
     campaigns: [],
   };
+  const normalizedPatch = { ...patch };
+  if (normalizedPatch.openFaults === undefined && normalizedPatch.openBreaches !== undefined) {
+    normalizedPatch.openFaults = normalizedPatch.openBreaches;
+  }
   const merged = sanitizeEdgelordConfig({
     ...existing,
-    ...patch,
-    campaigns: patch.campaigns !== undefined ? patch.campaigns : existing.campaigns,
+    ...normalizedPatch,
+    campaigns: normalizedPatch.campaigns !== undefined ? normalizedPatch.campaigns : existing.campaigns,
   });
 
   const localFile = localProjectFile(root, env);
@@ -435,19 +454,21 @@ function selectBridgeTargets(root = process.cwd()) {
   return result;
 }
 
-// Appends a surviving red-team breach proposal to RainMaker's shared intake queue (.rainmaker-inbox.jsonl).
-function appendRainmakerInboxBreach(root = process.cwd(), breach = {}) {
-  const cleanSummary = sanitizeText(String(breach.summary || breach.vector || ''), 160);
+// Appends a surviving red-team fault, failure point, or vulnerability proposal to RainMaker's shared intake queue (.rainmaker-inbox.jsonl).
+function appendRainmakerInboxFault(root = process.cwd(), fault = {}) {
+  const cleanSummary = sanitizeText(String(fault.summary || fault.vector || ''), 160);
   if (!cleanSummary) return null;
-  const personaKey = normalizePersona(breach.persona) || DEFAULT_PERSONA;
+  const personaKey = normalizePersona(fault.persona) || DEFAULT_PERSONA;
+  const cleanKind = sanitizeText(String(fault.kind || 'redteam-fault'), 32) || 'redteam-fault';
   const record = {
-    id: sanitizeText(String(breach.id || `el-${Date.now().toString(36)}`), 32),
+    id: sanitizeText(String(fault.id || `el-${Date.now().toString(36)}`), 32),
     timestampIso: new Date().toISOString(),
     from: 'edgelord',
     persona: personaDisplayName(personaKey),
-    kind: 'redteam-breach',
-    boundary: sanitizeBoundaryTarget(String(breach.boundary || breach.targetBoundary || '')) || sanitizeText(String(breach.boundary || breach.targetBoundary || ''), 64),
-    ePatch: sanitizeText(String(breach.ePatch || '15m (10 LOC)'), 48),
+    kind: cleanKind,
+    isSafeGateFailure: fault.isSafeGateFailure !== false,
+    boundary: sanitizeBoundaryTarget(String(fault.boundary || fault.targetBoundary || '')) || sanitizeText(String(fault.boundary || fault.targetBoundary || ''), 64),
+    ePatch: sanitizeText(String(fault.ePatch || '15m (10 LOC)'), 48),
     summary: cleanSummary,
     status: 'pending',
   };
@@ -455,13 +476,15 @@ function appendRainmakerInboxBreach(root = process.cwd(), breach = {}) {
   fs.appendFileSync(fp, JSON.stringify(record) + '\n', 'utf8');
   return record;
 }
+const appendRainmakerInboxBreach = appendRainmakerInboxFault;
 
-// Records a red-team/chaos campaign vector into .edgelord.json and automatically forwards breaches to .rainmaker-inbox.jsonl.
+// Records a red-team/chaos campaign vector into .edgelord.json and automatically forwards surviving faults to .rainmaker-inbox.jsonl.
 function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) {
   const existing = readEdgelordConfig(root, env) || {
     shared: true,
     persona: DEFAULT_PERSONA,
     vectorsFired: 0,
+    openFaults: 0,
     openBreaches: 0,
     blockedByShield: 0,
     campaigns: [],
@@ -474,19 +497,23 @@ function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) 
   if (idx >= 0) nextCampaigns[idx] = cleanItem;
   else nextCampaigns.push(cleanItem);
 
-  const isBreach = cleanItem.outcome === 'breach';
+  const isFault = isFaultOutcome(cleanItem.outcome);
   const vectorsAdd = Math.max(1, Number(campaign.vectorsCount) || 1);
+  const openFaultCount = nextCampaigns.filter((c) => isFaultOutcome(c.outcome)).length;
   const next = writeEdgelordConfig(root, {
     vectorsFired: (Number(existing.vectorsFired) || 0) + vectorsAdd,
-    openBreaches: nextCampaigns.filter((c) => c.outcome === 'breach').length,
-    blockedByShield: (Number(existing.blockedByShield) || 0) + (isBreach ? 0 : vectorsAdd),
+    openFaults: openFaultCount,
+    openBreaches: openFaultCount,
+    blockedByShield: (Number(existing.blockedByShield) || 0) + (isFault ? 0 : vectorsAdd),
     campaigns: nextCampaigns,
   }, env);
 
-  if (isBreach && campaign.logToInbox !== false) {
-    appendRainmakerInboxBreach(root, {
+  if (isFault && campaign.logToInbox !== false) {
+    appendRainmakerInboxFault(root, {
       id: `el-${cleanItem.id.toLowerCase()}`,
       persona: next.persona,
+      kind: campaign.inboxKind || 'redteam-fault',
+      isSafeGateFailure: campaign.isSafeGateFailure !== false,
       targetBoundary: cleanItem.targetBoundary,
       ePatch: campaign.ePatch || '15m (10 LOC)',
       summary: `${cleanItem.targetBoundary}: ${cleanItem.vector}`,
@@ -564,7 +591,7 @@ function parseSafeReproducerCommand(reproducer, root) {
   return { safe: false, reason: `unsupported test runner in reproducer: ${bin}` };
 }
 
-// Re-verifies open breach campaigns in .edgelord.json by executing their safe local test reproducer commands.
+// Re-verifies open fault campaigns in .edgelord.json by executing their safe local test reproducer commands.
 function verifyCampaigns(root = process.cwd(), env = process.env) {
   const existing = readEdgelordConfig(root, env);
   if (!existing || !Array.isArray(existing.campaigns)) {
@@ -575,6 +602,7 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
       resolvedIds: [],
       stillOpenIds: [],
       inboxResolved: 0,
+      openFaults: 0,
       openBreaches: 0,
       blockedByShield: 0,
       results: [],
@@ -591,7 +619,7 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
 
   for (let i = 0; i < nextCampaigns.length; i++) {
     const item = nextCampaigns[i];
-    if (item.outcome !== 'breach') continue;
+    if (!isFaultOutcome(item.outcome)) continue;
     checked++;
     const parsedCmd = parseSafeReproducerCommand(item.reproducer, root);
     if (!parsedCmd.safe) {
@@ -640,11 +668,13 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
   let inboxResolved = 0;
 
   if (resolvedIds.length > 0) {
+    const remainingFaults = nextCampaigns.filter((c) => isFaultOutcome(c.outcome)).length;
     updatedConfig = writeEdgelordConfig(
       root,
       {
         campaigns: nextCampaigns,
-        openBreaches: nextCampaigns.filter((c) => c.outcome === 'breach').length,
+        openFaults: remainingFaults,
+        openBreaches: remainingFaults,
         blockedByShield: (Number(existing.blockedByShield) || 0) + resolvedIds.length,
       },
       env
@@ -689,6 +719,7 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
     resolvedIds,
     stillOpenIds,
     inboxResolved,
+    openFaults: updatedConfig.openFaults,
     openBreaches: updatedConfig.openBreaches,
     blockedByShield: updatedConfig.blockedByShield,
     config: updatedConfig,
@@ -729,6 +760,12 @@ function readCrewPeerStores(root = process.cwd()) {
 function formatCrewContext(root = process.cwd()) {
   const { peers, inboxPending } = readCrewPeerStores(root);
   const parts = [];
+  if (peers.headhoncho) {
+    const hh = peers.headhoncho;
+    const mode = sanitizeText(String(hh.mode || hh.posture || 'chief-of-staff'), 24);
+    const decisions = Array.isArray(hh.decisions) ? hh.decisions.length : (Number(hh.decisionCount) || 0);
+    parts.push(`HeadHoncho(Mike): mode=${mode} (${decisions} decisions)`);
+  }
   if (peers.rainmaker) {
     const rm = peers.rainmaker;
     const outcome = sanitizeText(String(rm.activeOutcome || rm.northStar || 'active'), 55);
@@ -753,6 +790,47 @@ function formatCrewContext(root = process.cwd()) {
     const ux = sanitizeText(String(hp.activeFlow || hp.glassStatus || 'armed'), 45);
     parts.push(`Hipster(Sammy): ${ux}`);
   }
+  if (peers.infrasmith) {
+    const is = peers.infrasmith;
+    const status = is.rollbackReady === false
+      ? 'rollback=NO'
+      : (is.rollbackReady === true ? 'rollback=OK' : sanitizeText(String(is.status || is.deployStatus || 'armed'), 24));
+    parts.push(`InfraSmith(Zack): ${status}`);
+  }
+  if (peers.storyteller) {
+    const st = peers.storyteller;
+    const status = sanitizeText(String(st.status || st.activeCampaign || st.positioning || 'armed'), 28);
+    parts.push(`StoryTeller(Nate): ${status}`);
+  }
+  if (peers.cloutchaser) {
+    const cc = peers.cloutchaser;
+    const status = cc.safeToPublish === false
+      ? 'publish=HOLD'
+      : sanitizeText(String(cc.status || cc.activeCampaign || (cc.safeToPublish === true ? 'publish=OK' : 'armed')), 28);
+    parts.push(`CloutChaser(Vic): ${status}`);
+  }
+  if (peers.userchamp) {
+    const uc = peers.userchamp;
+    const status = uc.reproVerified === true
+      ? 'repro=YES'
+      : sanitizeText(String(uc.status || uc.activeQueue || 'armed'), 28);
+    parts.push(`UserChamp(Ray): ${status}`);
+  }
+  if (peers.redline) {
+    const rl = peers.redline;
+    const status = sanitizeText(String(rl.policyStatus || rl.status || 'armed'), 24);
+    parts.push(`RedLine(Jules): policy=${status}`);
+  }
+  if (peers.measureup) {
+    const mu = peers.measureup;
+    const status = sanitizeText(String(mu.marginStatus || mu.status || 'armed'), 24);
+    parts.push(`MeasureUp(Dave): margin=${status}`);
+  }
+  if (peers.dealmaker) {
+    const dm = peers.dealmaker;
+    const status = sanitizeText(String(dm.pipelineStatus || dm.status || dm.activeCampaign || 'armed'), 28);
+    parts.push(`DealMaker(Quinn): ${status}`);
+  }
   return parts.length > 0 ? `Crew Peers [active] ${parts.join(' | ')}`.slice(0, 240) : '';
 }
 
@@ -775,7 +853,7 @@ function readVibesHotspots(root = process.cwd()) {
     ).trim().toLowerCase();
     if (riskStr) {
       if (/^(?:low|none|info|minimal|trivial|safe|clean)$/.test(riskStr)) return false;
-      if (/^(?:high|critical|severe|elevated|p0|p1|hot|breach|danger)$/.test(riskStr)) return true;
+      if (/^(?:high|critical|severe|elevated|p0|p1|hot|fault|breach|danger)$/.test(riskStr)) return true;
     }
     const rawScore = row.riskScore ?? row.risk_score ?? row.score ?? row.prismScore ?? row.prism_score;
     if (rawScore !== undefined && rawScore !== null && rawScore !== '') {
@@ -910,12 +988,14 @@ function syncTelemetryWorkspace(root = process.cwd(), env = process.env, cfgOver
   const wsKey = `${name}-${hash}`;
   const updatedAtIso = new Date().toISOString();
 
+  const openFaults = Number(cfg.openFaults ?? cfg.openBreaches) || 0;
   const entry = {
     id: wsKey,
     name,
     persona: normalizePersona(cfg.persona) || DEFAULT_PERSONA,
     vectorsFired: Number(cfg.vectorsFired) || 0,
-    openBreaches: Number(cfg.openBreaches) || 0,
+    openFaults,
+    openBreaches: openFaults,
     blockedByShield: Number(cfg.blockedByShield) || 0,
     updatedAtIso,
   };
@@ -923,6 +1003,7 @@ function syncTelemetryWorkspace(root = process.cwd(), env = process.env, cfgOver
   existing.workspaces[wsKey] = entry;
   existing.persona = entry.persona;
   existing.vectorsFired = entry.vectorsFired;
+  existing.openFaults = entry.openFaults;
   existing.openBreaches = entry.openBreaches;
   existing.blockedByShield = entry.blockedByShield;
   existing.updatedAtIso = updatedAtIso;
@@ -940,8 +1021,9 @@ function formatEdgelordContext(root = process.cwd(), env = process.env, options 
     const pName = personaDisplayName(cfg.persona);
     const mode = cfg.shared === false ? 'local' : '.edgelord.json, shared';
     const targetInfo = cfg.activeTarget ? ` | activeTarget: ${cfg.activeTarget}` : '';
+    const openFaults = Number(cfg.openFaults ?? cfg.openBreaches) || 0;
     lines.push(
-      `EdgeLord Store (${mode} · ${pName}): ${cfg.vectorsFired} vectors fired · ${cfg.openBreaches} open breach(es) · ${cfg.blockedByShield} shield blocks${targetInfo}`
+      `EdgeLord Store (${mode} · ${pName}): ${cfg.vectorsFired} vectors fired · ${openFaults} open fault(s) · ${cfg.blockedByShield} shield blocks${targetInfo}`
     );
   } else {
     lines.push('EdgeLord Store: uninitialized (run /edgelord target or record a campaign to create .edgelord.json)');
@@ -974,6 +1056,7 @@ module.exports = {
   RAINMAKER_INBOX_FILE,
   ALLOWED_SINKS,
   ALLOWED_OUTCOMES,
+  isFaultOutcome,
   sanitizeText,
   sanitizeBoundaryTarget,
   sanitizeCampaignItem,
@@ -986,6 +1069,7 @@ module.exports = {
   writeEdgelordConfig,
   scanFallbackBridgeTargets,
   selectBridgeTargets,
+  appendRainmakerInboxFault,
   appendRainmakerInboxBreach,
   recordCampaign,
   verifyCampaigns,

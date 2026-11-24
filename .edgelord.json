@@ -1,9 +1,10 @@
 {
   "shared": true,
   "persona": "ronica",
-  "vectorsFired": 64,
+  "vectorsFired": 82,
+  "openFaults": 0,
   "openBreaches": 0,
-  "blockedByShield": 64,
+  "blockedByShield": 82,
   "campaigns": [
     {
       "id": "RT-01",
@@ -50,7 +51,7 @@
     {
       "id": "RT-07",
       "targetBoundary": "hooks/campaign.js->proc,fs",
-      "vector": "Inject shell metacharacter reproducer into verifyCampaigns while re-verifying passing breach and resolving .rainmaker-inbox.jsonl",
+      "vector": "Inject shell metacharacter reproducer into verifyCampaigns while re-verifying passing fault and resolving .rainmaker-inbox.jsonl",
       "outcome": "blocked",
       "reproducer": "node --test test/hooks.test.js"
     },
@@ -58,6 +59,13 @@
       "id": "RT-08",
       "targetBoundary": "hooks/campaign.js->fs,serde",
       "vector": "Extract high-risk PRISM hotspots from .ai-audit/annotations.jsonl and persist censored telemetry to workspaces-meta.json",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-09",
+      "targetBoundary": "hooks/ensemble.js->fs,env",
+      "vector": "Verify 13-persona CREW_PIPELINE_ORDER parity (headhoncho ahead of rainmaker), 8-harness coexistence, and single-owner guard on all 12 sibling stores and .crew.json",
       "outcome": "blocked",
       "reproducer": "node --test test/hooks.test.js"
     }

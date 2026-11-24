@@ -32,5 +32,5 @@ Execute against real code inside an isolated `os.tmpdir()` harness:
 
 ## Verdict & Handoff
 
-- Record the campaign in `.edgelord.json`. If state corrupts, deadlocks, or blows past the load envelope, log a `BREACH` and append a `redteam-breach` item to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).
-- Emit `[EDGELORD-REPORT id=<task-id> vectors=<N> breaches=<M> status=<BREACH|BULLETPROOF>]` and end with `Vectors fired:`, `Breaches / survivors:`, and `Reproducer command:`.
+- Record the campaign in `.edgelord.json`. If state corrupts, deadlocks, crashes, or blows past the load envelope, log a `FAULT` and append a `redteam-fault` item to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).
+- Emit `[EDGELORD-REPORT id=<task-id> vectors=<N> faults=<M> status=<FAULT|BULLETPROOF>]` and end with `Vectors fired:`, `Faults / failure points:`, and `Reproducer command:`.

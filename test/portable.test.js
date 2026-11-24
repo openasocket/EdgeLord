@@ -196,3 +196,35 @@ test('Pi and OpenCode ESM adapters load and parse commands cleanly', async () =>
   assert.strictEqual(typeof ocMod.default.setup, 'function');
 });
 
+test('user-facing docs, skills, agents, and templates use proactive fault/failure-point vernacular (zero post-incident breach framing)', () => {
+  const userFacingFiles = [
+    'AGENTS.md',
+    'README.md',
+    'SPEC.md',
+    'CREW_PROTOCOL.md',
+    '.github/copilot-instructions.md',
+    'skills/edgelord/SKILL.md',
+    'skills/edgelord-fuzz/SKILL.md',
+    'skills/edgelord-chaos/SKILL.md',
+    'skills/edgelord-redteam/SKILL.md',
+    'skills/edgelord-gain/SKILL.md',
+    'agents/edgelord.md',
+    'agents/edgelord-redteam.md',
+  ];
+  const forbiddenVernacular = [
+    /\b0[- ]breach(?:es)?\b/i,
+    /\bstatus=<BREACH\|/i,
+    /\bstatus=BREACH\b/,
+    /\bbreaches=/i,
+    /Breaches \/ survivors:/i,
+    /\bsurviving breach(?:es)?\b/i,
+    /\bopen breach(?:\(es\)|es)\b/i,
+  ];
+  for (const rel of userFacingFiles) {
+    const text = readText(rel);
+    for (const re of forbiddenVernacular) {
+      assert.strictEqual(re.test(text), false, `${rel} must not contain deprecated breach framing matching ${re}`);
+    }
+  }
+});
+
