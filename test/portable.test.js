@@ -129,6 +129,11 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
     'CREW_DB_PATH',
     'INV-LLM-07',
     '[CREW-PUSHBACK]',
+    'Grounded Candor (Anti-Sycophancy)',
+    'No Filler Praise:',
+    'Evidence-Only Approval:',
+    'Gates Before Agreement:',
+    'social pressure',
   ]) {
     assert.ok(agents.includes(requiredPhrase), `AGENTS.md missing required phrase: ${requiredPhrase}`);
   }
