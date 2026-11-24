@@ -123,8 +123,11 @@ function handleSubcommand(cmd, cwd, env = process.env) {
   }
 
   if (cmd.action === 'verify') {
-    const report = verifyCampaigns(cwd);
-    return `EDGELORD fault verification complete: ${report.resolved}/${report.checked} open fault(s) resolved (${report.openFaults} remaining, ${report.inboxResolved} inbox entry/entries marked resolved).\n\n${formatEdgelordContext(cwd)}`;
+    const report = verifyCampaigns(cwd, env);
+    const hardBlockNote = report.hardBlockIds && report.hardBlockIds.length > 0
+      ? ` [INV-LLM-07 HARD-BLOCK: ${report.hardBlockIds.join(', ')} reached 3-round cap — emit 1 hard-block [CREW-PUSHBACK] card and hold release]`
+      : '';
+    return `EDGELORD fault verification complete: ${report.resolved}/${report.checked} open fault(s) resolved (${report.openFaults} remaining, ${report.inboxResolved} inbox entry/entries marked resolved).${hardBlockNote}\n\n${formatEdgelordContext(cwd, env)}`;
   }
 
   if (cmd.action === 'share') {

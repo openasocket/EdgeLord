@@ -31,6 +31,7 @@ const {
 } = require('../hooks/corpus');
 const {
   CREW_PEER_FILES,
+  MAX_FAULT_ROUNDS,
   checkEdgelordJson,
   checkCrewStoreJson,
   sanitizeBoundaryTarget,
@@ -39,6 +40,8 @@ const {
   writeEdgelordConfig,
   scanFallbackBridgeTargets,
   selectBridgeTargets,
+  evaluateFaultRoundCap,
+  formatHardBlockPushbackCard,
   appendRainmakerInboxFault,
   appendRainmakerInboxBreach,
   recordCampaign,
@@ -1682,6 +1685,133 @@ test('solo empty hooks/session-start.js stdout stays <= 1100 tokens', () => {
   assert.strictEqual(parsed.hookSpecificOutput.hookEventName, 'SessionStart');
   const approxTokens = Math.ceil(Buffer.byteLength(res.stdout, 'utf8') / 4);
   assert.ok(approxTokens <= 1100, `solo empty session-start.js stdout was ${approxTokens} tokens (must be <= 1100)`);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('verifyCampaigns captures verbatim stdout + exitCode with worktree port/DB isolation and INV-LLM-07 max-3-round cap triggers hard-block pushback', () => {
+  const tmp = makeTmpDir();
+  const isolatedDb = path.join(tmp, 'worktree-slot1.db');
+  const isolatedTmp = path.join(tmp, 'wt-tmp');
+  fs.mkdirSync(path.join(tmp, 'test'), { recursive: true });
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+
+  const env = {
+    ...process.env,
+    XDG_CONFIG_HOME: path.join(tmp, '.config'),
+    CREW_PORT_BASE: '15040',
+    CREW_DB_PATH: isolatedDb,
+    CREW_TMP_DIR: isolatedTmp,
+  };
+
+  // Passing reproducer asserting CREW_PORT_BASE and CREW_DB_PATH propagation
+  fs.writeFileSync(
+    path.join(tmp, 'test', 'pass-isolated.test.js'),
+    "const test = require('node:test');\nconst assert = require('node:assert');\ntest('isolated env check', () => {\n  console.log('VERBATIM_PORT=' + process.env.CREW_PORT_BASE);\n  assert.strictEqual(process.env.CREW_PORT_BASE, '15040');\n  assert.ok(process.env.CREW_DB_PATH && process.env.CREW_DB_PATH.endsWith('worktree-slot1.db'));\n});\n"
+  );
+
+  // Failing reproducer that survives 3 builder<->EdgeLord rounds (INV-LLM-07)
+  fs.writeFileSync(
+    path.join(tmp, 'test', 'fail-loop.test.js'),
+    "const test = require('node:test');\nconst assert = require('node:assert');\ntest('surviving fault', () => {\n  console.log('VERBATIM_FAULT_OUTPUT');\n  assert.strictEqual(1, 2);\n});\n"
+  );
+
+  assert.strictEqual(MAX_FAULT_ROUNDS, 3);
+  assert.deepStrictEqual(evaluateFaultRoundCap(2), {
+    rounds: 2,
+    maxRounds: 3,
+    hardBlock: false,
+    action: 'continue',
+  });
+  assert.deepStrictEqual(evaluateFaultRoundCap(3), {
+    rounds: 3,
+    maxRounds: 3,
+    hardBlock: true,
+    action: 'hold-release-and-pushback',
+  });
+
+  // Record a passing fault (round 1)
+  recordCampaign(
+    tmp,
+    {
+      id: 'RT-ISO-01',
+      targetBoundary: 'src/server.js->http-in,sql',
+      vector: 'Isolated worktree port/DB boundary check',
+      outcome: 'fault',
+      reproducer: 'node --test test/pass-isolated.test.js',
+    },
+    env
+  );
+
+  // Record a surviving fault across 3 unresolved rounds (1 -> 2 -> 3)
+  for (let r = 1; r <= 3; r++) {
+    recordCampaign(
+      tmp,
+      {
+        id: 'RT-CAP-03',
+        targetBoundary: 'src/auth.js->http-in,auth',
+        vector: 'Cross-tenant IDOR survives builder fix attempt',
+        outcome: 'fault',
+        reproducer: 'node --test test/fail-loop.test.js',
+      },
+      env
+    );
+  }
+
+  const cfgBefore = readEdgelordConfig(tmp, env);
+  const cappedEntry = cfgBefore.campaigns.find((c) => c.id === 'RT-CAP-03');
+  assert.strictEqual(cappedEntry.rounds, 3);
+
+  // Inbox must contain sanitized hardBlock: true + surviving reproducer (<4096B, LF-only)
+  const inboxRaw = fs.readFileSync(path.join(tmp, '.rainmaker-inbox.jsonl'), 'utf8');
+  assert.ok(!inboxRaw.includes('\r'));
+  const inboxRows = inboxRaw.trim().split('\n').map((l) => JSON.parse(l));
+  const round3Inbox = inboxRows.find((r) => r.id === 'el-rt-cap-03' && r.rounds === 3);
+  assert.ok(round3Inbox, 'round 3 fault must log surviving reproducer to .rainmaker-inbox.jsonl');
+  assert.strictEqual(round3Inbox.hardBlock, true);
+  assert.strictEqual(round3Inbox.reproducer, 'node --test test/fail-loop.test.js');
+  assert.strictEqual(checkCrewStoreJson(inboxRaw, '.rainmaker-inbox.jsonl'), null);
+
+  // verifyCampaigns captures raw verbatim stdout + exitCode + worktreeEnv and flags hardBlockIds
+  const report = verifyCampaigns(tmp, env);
+  assert.strictEqual(report.worktreeEnv.portBase, '15040');
+  assert.strictEqual(report.worktreeEnv.dbPath, isolatedDb);
+  assert.strictEqual(report.worktreeEnv.tmpDir, isolatedTmp);
+  assert.deepStrictEqual(report.resolvedIds, ['RT-ISO-01']);
+  assert.deepStrictEqual(report.stillOpenIds, ['RT-CAP-03']);
+  assert.deepStrictEqual(report.hardBlockIds, ['RT-CAP-03']);
+
+  const passRes = report.results.find((r) => r.id === 'RT-ISO-01');
+  assert.strictEqual(passRes.passed, true);
+  assert.strictEqual(passRes.exitCode, 0);
+  assert.ok(passRes.stdout.includes('VERBATIM_PORT=15040'));
+
+  const failRes = report.results.find((r) => r.id === 'RT-CAP-03');
+  assert.strictEqual(failRes.passed, false);
+  assert.notStrictEqual(failRes.exitCode, 0);
+  assert.strictEqual(failRes.rounds, 3);
+  assert.strictEqual(failRes.hardBlock, true);
+  assert.ok(failRes.stdout.includes('VERBATIM_FAULT_OUTPUT'));
+
+  // Hard-block [CREW-PUSHBACK] card strips hostile URLs/local paths and formats canonical wire card
+  const card = formatHardBlockPushbackCard({
+    id: 'PB-03',
+    faultId: 'RT-CAP-03',
+    targetBoundary: 'src/auth.js->http-in,auth',
+    rounds: 3,
+    reproducer: 'node --test test/fail-loop.test.js',
+    summary: 'Cross-tenant leak at https://internal.corp/secret and /home/alice/key.pem',
+  });
+  assert.ok(card.startsWith('[CREW-PUSHBACK id=PB-03 from=edgelord severity=hard-block]'));
+  assert.ok(card.includes('INV-LLM-07'));
+  assert.ok(card.includes('.rainmaker-inbox.jsonl'));
+  assert.ok(!card.includes('https://internal.corp'));
+  assert.ok(!card.includes('/home/alice'));
+
+  // /edgelord verify subcommand surfaces INV-LLM-07 hard-block escalation
+  const verifyOut = handleSubcommand({ action: 'verify' }, tmp, env);
+  assert.ok(verifyOut.includes('INV-LLM-07 HARD-BLOCK: RT-CAP-03'));
+  assert.ok(verifyOut.includes('[CREW-PUSHBACK]'));
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });

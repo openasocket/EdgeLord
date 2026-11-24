@@ -17,6 +17,7 @@ const CREW_PEER_FILES = Object.freeze(
   }, {})
 );
 const RAINMAKER_INBOX_FILE = '.rainmaker-inbox.jsonl';
+const MAX_FAULT_ROUNDS = 3;
 const SAFE_PATH = /^[\w.@+\/-]+$/;
 const ALLOWED_SINKS = new Set([
   'http-in', 'cli-in', 'webhook-in', 'http-out', 'ci',
@@ -520,13 +521,21 @@ function sanitizeCampaignItem(item, idx = 0) {
     else outcome = rawOutcome;
   }
   const reproducer = sanitizeText(String(item.reproducer || 'node --test test/*.test.js'), 120);
-  return {
+  const out = {
     id,
     targetBoundary,
     vector,
     outcome,
     reproducer,
   };
+  const rawRounds = item.rounds !== undefined ? item.rounds : item.round;
+  if (rawRounds !== undefined && rawRounds !== null && rawRounds !== '') {
+    const n = Math.floor(Number(rawRounds));
+    if (Number.isFinite(n) && n >= 1) {
+      out.rounds = Math.min(99, n);
+    }
+  }
+  return out;
 }
 
 function sanitizeEdgelordConfig(cfg = {}) {
@@ -865,6 +874,45 @@ function selectBridgeTargets(root = process.cwd()) {
   return result;
 }
 
+// Evaluates whether a fault has hit the INV-LLM-07 max-3-round builder<->EdgeLord cap.
+function evaluateFaultRoundCap(campaignOrRounds, maxRounds = MAX_FAULT_ROUNDS) {
+  const cap = Number.isFinite(Number(maxRounds)) && Number(maxRounds) >= 1 ? Math.floor(Number(maxRounds)) : MAX_FAULT_ROUNDS;
+  const raw = typeof campaignOrRounds === 'object' && campaignOrRounds !== null
+    ? (campaignOrRounds.rounds ?? campaignOrRounds.round ?? 1)
+    : campaignOrRounds;
+  const rounds = Number.isFinite(Number(raw)) && Number(raw) >= 0 ? Math.floor(Number(raw)) : 0;
+  const hardBlock = rounds >= cap;
+  return {
+    rounds,
+    maxRounds: cap,
+    hardBlock,
+    action: hardBlock ? 'hold-release-and-pushback' : 'continue',
+  };
+}
+
+// Formats a strictly censored hard-block [CREW-PUSHBACK] card when INV-LLM-07 round cap is reached.
+function formatHardBlockPushbackCard(opts = {}) {
+  const cardId = sanitizeText(String(opts.id || 'PB-01'), 24) || 'PB-01';
+  const faultId = sanitizeText(String(opts.faultId || opts.campaignId || 'RT-01'), 32) || 'RT-01';
+  const boundary = sanitizeBoundaryTarget(String(opts.targetBoundary || opts.boundary || '')) ||
+    sanitizeText(String(opts.targetBoundary || opts.boundary || 'target-boundary'), 80) ||
+    'target-boundary';
+  const rounds = Math.max(MAX_FAULT_ROUNDS, Math.floor(Number(opts.rounds) || MAX_FAULT_ROUNDS));
+  const reproducer = sanitizeText(String(opts.reproducer || 'node --test test/*.test.js'), 120) || 'node --test test/*.test.js';
+  const summary = sanitizeText(String(opts.summary || opts.vector || 'Surviving boundary fault failed verification'), 160) ||
+    'Surviving boundary fault failed verification';
+  return [
+    `[CREW-PUSHBACK id=${cardId} from=edgelord severity=hard-block]`,
+    `Executive Ask Challenged: Release of ${faultId} (${boundary}) after ${rounds} unresolved builder↔EdgeLord rounds`,
+    `Why the Crew Is Pushing Back: ${summary} (INV-LLM-07 max-${MAX_FAULT_ROUNDS}-round cap reached; reproducer \`${reproducer}\` logged to .rainmaker-inbox.jsonl).`,
+    `Crew's Recommended Call: Hold release and re-slice the root invariant with PropellerHead before resuming implementation.`,
+    `Impact Delta: Prevents shipping a verified boundary fault and stops unbounded builder↔red-team token burn.`,
+    `Options:`,
+    `1. (Recommended) Approve Crew's Call — Hold release and re-architect the failing boundary.`,
+    `2. Executive Override — Non-overridable for Safe gate failures; requires scope cut or boundary redesign.`,
+  ].join('\n');
+}
+
 // Appends a surviving red-team fault, failure point, or vulnerability proposal to RainMaker's shared intake queue (.rainmaker-inbox.jsonl).
 function appendRainmakerInboxFault(root = process.cwd(), fault = {}) {
   const cleanSummary = sanitizeText(String(fault.summary || fault.vector || ''), 160);
@@ -883,6 +931,18 @@ function appendRainmakerInboxFault(root = process.cwd(), fault = {}) {
     summary: cleanSummary,
     status: 'pending',
   };
+  if (fault.reproducer) {
+    const cleanRepro = sanitizeText(String(fault.reproducer), 120);
+    if (cleanRepro) record.reproducer = cleanRepro;
+  }
+  const rawRounds = fault.rounds !== undefined ? fault.rounds : fault.round;
+  if (rawRounds !== undefined && rawRounds !== null && rawRounds !== '') {
+    const n = Math.floor(Number(rawRounds));
+    if (Number.isFinite(n) && n >= 1) record.rounds = Math.min(99, n);
+  }
+  if (fault.hardBlock === true || (record.rounds && record.rounds >= MAX_FAULT_ROUNDS)) {
+    record.hardBlock = true;
+  }
   const fp = path.join(root, RAINMAKER_INBOX_FILE);
   fs.appendFileSync(fp, JSON.stringify(record) + '\n', 'utf8');
   return record;
@@ -904,11 +964,21 @@ function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) 
   if (!cleanItem) return existing;
 
   const idx = existing.campaigns.findIndex((c) => c.id === cleanItem.id);
+  const isFault = isFaultOutcome(cleanItem.outcome);
+  if (isFault) {
+    const hasExplicitRounds = campaign.rounds !== undefined || campaign.round !== undefined;
+    if (!hasExplicitRounds) {
+      const prevRounds = idx >= 0 && isFaultOutcome(existing.campaigns[idx].outcome)
+        ? (Number(existing.campaigns[idx].rounds) || 1)
+        : 0;
+      cleanItem.rounds = Math.min(99, prevRounds + 1);
+    }
+  }
+
   const nextCampaigns = [...existing.campaigns];
   if (idx >= 0) nextCampaigns[idx] = cleanItem;
   else nextCampaigns.push(cleanItem);
 
-  const isFault = isFaultOutcome(cleanItem.outcome);
   const vectorsAdd = Math.max(1, Number(campaign.vectorsCount) || 1);
   const openFaultCount = nextCampaigns.filter((c) => isFaultOutcome(c.outcome)).length;
   const next = writeEdgelordConfig(root, {
@@ -920,6 +990,7 @@ function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) 
   }, env);
 
   if (isFault && campaign.logToInbox !== false) {
+    const capStatus = evaluateFaultRoundCap(cleanItem);
     appendRainmakerInboxFault(root, {
       id: `el-${cleanItem.id.toLowerCase()}`,
       persona: next.persona,
@@ -928,6 +999,9 @@ function recordCampaign(root = process.cwd(), campaign = {}, env = process.env) 
       targetBoundary: cleanItem.targetBoundary,
       ePatch: campaign.ePatch || '15m (10 LOC)',
       summary: `${cleanItem.targetBoundary}: ${cleanItem.vector}`,
+      reproducer: cleanItem.reproducer,
+      rounds: cleanItem.rounds,
+      hardBlock: capStatus.hardBlock,
     });
   }
   return next;
@@ -1002,9 +1076,16 @@ function parseSafeReproducerCommand(reproducer, root) {
   return { safe: false, reason: `unsupported test runner in reproducer: ${bin}` };
 }
 
-// Re-verifies open fault campaigns in .edgelord.json by executing their safe local test reproducer commands.
+// Re-verifies open fault campaigns in .edgelord.json by executing their safe local test reproducer commands
+// inside the thread's isolated worktree env (CREW_PORT_BASE, CREW_DB_PATH, CREW_TMP_DIR), capturing raw verbatim stdout + exit code.
 function verifyCampaigns(root = process.cwd(), env = process.env) {
-  const existing = readEdgelordConfig(root, env);
+  const safeEnv = env || process.env;
+  const worktreeEnv = {
+    portBase: safeEnv.CREW_PORT_BASE ? String(safeEnv.CREW_PORT_BASE) : null,
+    dbPath: safeEnv.CREW_DB_PATH ? String(safeEnv.CREW_DB_PATH) : null,
+    tmpDir: safeEnv.CREW_TMP_DIR ? String(safeEnv.CREW_TMP_DIR) : null,
+  };
+  const existing = readEdgelordConfig(root, safeEnv);
   if (!existing || !Array.isArray(existing.campaigns)) {
     return {
       checked: 0,
@@ -1012,10 +1093,12 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
       stillOpen: 0,
       resolvedIds: [],
       stillOpenIds: [],
+      hardBlockIds: [],
       inboxResolved: 0,
       openFaults: 0,
       openBreaches: 0,
       blockedByShield: 0,
+      worktreeEnv,
       results: [],
     };
   }
@@ -1025,6 +1108,7 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
   const resolvedBoundaries = new Set();
   const resolvedVectors = [];
   const stillOpenIds = [];
+  const hardBlockIds = [];
   const results = [];
   let checked = 0;
 
@@ -1032,28 +1116,41 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
     const item = nextCampaigns[i];
     if (!isFaultOutcome(item.outcome)) continue;
     checked++;
+    const capStatus = evaluateFaultRoundCap(item);
     const parsedCmd = parseSafeReproducerCommand(item.reproducer, root);
     if (!parsedCmd.safe) {
       stillOpenIds.push(item.id);
+      if (capStatus.hardBlock) hardBlockIds.push(item.id);
       results.push({
         id: item.id,
         reproducer: item.reproducer,
         passed: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        rounds: capStatus.rounds,
+        hardBlock: capStatus.hardBlock,
+        worktreeEnv,
         reason: parsedCmd.reason,
       });
       continue;
     }
 
+    const spawnEnv = { ...safeEnv };
+    delete spawnEnv.NODE_TEST_CONTEXT;
     const proc = spawnSync(parsedCmd.bin, parsedCmd.args, {
       cwd: root,
-      env,
+      env: spawnEnv,
       encoding: 'utf8',
       stdio: 'pipe',
       timeout: 15000,
       shell: false,
     });
+    const exitCode = typeof proc.status === 'number' ? proc.status : 1;
+    const rawStdout = String(proc.stdout || '');
+    const rawStderr = String(proc.stderr || '');
 
-    if (proc.status === 0 && !proc.error) {
+    if (exitCode === 0 && !proc.error) {
       item.outcome = 'blocked';
       resolvedIds.push(item.id);
       if (item.targetBoundary) resolvedBoundaries.add(item.targetBoundary);
@@ -1062,15 +1159,28 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
         id: item.id,
         reproducer: item.reproducer,
         passed: true,
+        exitCode,
+        stdout: rawStdout,
+        stderr: rawStderr,
+        rounds: capStatus.rounds,
+        hardBlock: false,
+        worktreeEnv,
         reason: null,
       });
     } else {
       stillOpenIds.push(item.id);
+      if (capStatus.hardBlock) hardBlockIds.push(item.id);
       results.push({
         id: item.id,
         reproducer: item.reproducer,
         passed: false,
-        reason: proc.error ? String(proc.error.message || proc.error) : `exit status ${proc.status}`,
+        exitCode,
+        stdout: rawStdout,
+        stderr: rawStderr,
+        rounds: capStatus.rounds,
+        hardBlock: capStatus.hardBlock,
+        worktreeEnv,
+        reason: proc.error ? String(proc.error.message || proc.error) : `exit status ${exitCode}`,
       });
     }
   }
@@ -1088,7 +1198,7 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
         openBreaches: remainingFaults,
         blockedByShield: (Number(existing.blockedByShield) || 0) + resolvedIds.length,
       },
-      env
+      safeEnv
     );
 
     const inboxPath = path.join(root, RAINMAKER_INBOX_FILE);
@@ -1129,10 +1239,12 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
     stillOpen: stillOpenIds.length,
     resolvedIds,
     stillOpenIds,
+    hardBlockIds,
     inboxResolved,
     openFaults: updatedConfig.openFaults,
     openBreaches: updatedConfig.openBreaches,
     blockedByShield: updatedConfig.blockedByShield,
+    worktreeEnv,
     config: updatedConfig,
     results,
   };
@@ -1465,10 +1577,13 @@ function formatEdgelordContext(root = process.cwd(), env = process.env, options 
 module.exports = {
   CREW_PEER_FILES,
   RAINMAKER_INBOX_FILE,
+  MAX_FAULT_ROUNDS,
   ALLOWED_SINKS,
   ALLOWED_OUTCOMES,
   SENSITIVE_TEXT,
   isFaultOutcome,
+  evaluateFaultRoundCap,
+  formatHardBlockPushbackCard,
   stripInvisibleChars,
   normalizeUnicode,
   decodeJsonEscapes,

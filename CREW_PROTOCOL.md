@@ -239,11 +239,31 @@ Glass/CLI proof: vm.Script compilation + 4,562-session payload verified on ~/.co
 ```
 
 ### 3.5 `EdgeLord` (Ruckus Ron/Ronica) $\rightarrow$ Adversarial Red-Team & Chaos Envelope
+
+- **Cross-Model-Family Adversarial Mandate:** Whenever `>= 2` model families are available in Crew (`crossFamilyReview: true`), execute EdgeLord red-team and playtest verification on a **different model family** than the builder harness so single-family blind spots are caught.
+- **Verbatim Reproducer Proof & Worktree Isolation:** Every passing (`BULLETPROOF`) or failing (`FAULT`) `[EDGELORD-REPORT]` MUST paste raw verbatim `stdout` + `exit code` captured from the thread's isolated worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`)—never prose summaries.
+- **Max-3-Round Loop Cap (`INV-LLM-07`):** Record `Expected · Saw · Fence · Dead Ends[]` on failed rounds. After **3 unresolved builder↔EdgeLord rounds** on a fault, hold release, log the surviving reproducer (`hardBlock: true`, `<4096B`, LF-only) to `.rainmaker-inbox.jsonl`, and emit **1 `hard-block` `[CREW-PUSHBACK]` card**.
+
 ```text
-[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 status=BULLETPROOF]
-Fired hostile module names (.env:gateway(1f,0b)), invalid role enums (bad:unknownrole(1f,0b)), self-loop flows (hooks->hooks), and raw newlines in tooltip strings against surface.js and dashboard.ts. All 4 vectors blocked or sanitized.
+[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 round=1 status=BULLETPROOF]
+Worktree Isolation: CREW_PORT_BASE=15020 CREW_DB_PATH=.tmp/worktree-1.db | Exit code: 0
+Verifier Model Family: cross-family (verifier != builder)
+Verbatim stdout:
+✔ sanitizeArchitecture rejects .env module, invalid role enum, and self-loop flows (1.2ms)
+ℹ tests 4 | pass 4 | fail 0
 
 Vectors fired: 4 (.env module injection, invalid role enum, self-loop flow, unescaped script newline).
 Faults / failure points: 0 Faults (no surviving faults or vulnerabilities; all caught by sanitizeArchitecture and vm.Script gate).
 Reproducer command: node --test test/hooks.test.js
+```
+
+```text
+[CREW-PUSHBACK id=PB-01 from=edgelord severity=hard-block]
+Executive Ask Challenged: Release of VAL-01 after 3 unresolved builder↔EdgeLord rounds
+Why the Crew Is Pushing Back: Surviving fault at hooks/surface.js:118 still reproduces after round 3 (INV-LLM-07 max-3-round cap reached; reproducer logged to .rainmaker-inbox.jsonl).
+Crew's Recommended Call: Hold release and re-slice the root invariant with PropellerHead before resuming implementation.
+Impact Delta: Prevents shipping a verified boundary fault and stops unbounded builder↔red-team token burn.
+Options:
+1. (Recommended) Approve Crew's Call — Hold release and re-architect the failing boundary.
+2. Executive Override — Non-overridable for Safe gate failures; requires scope cut or boundary redesign.
 ```
