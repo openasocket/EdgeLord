@@ -121,15 +121,18 @@ function scrubProtoPollution() {
 
 function classifyVectorOutcome(val, threw, err, vector, ctx, options) {
   const protoWasPolluted = scrubProtoPollution();
-  if (protoWasPolluted) return 'breach';
+  if (protoWasPolluted) return 'fault';
+  if (typeof options.isFault === 'function') {
+    return options.isFault(val, vector, ctx, err) ? 'fault' : 'blocked';
+  }
   if (typeof options.isBreach === 'function') {
-    return options.isBreach(val, vector, ctx, err) ? 'breach' : 'blocked';
+    return options.isBreach(val, vector, ctx, err) ? 'fault' : 'blocked';
   }
   if (typeof options.isBlocked === 'function') {
-    return options.isBlocked(val, vector, ctx, err) ? 'blocked' : 'breach';
+    return options.isBlocked(val, vector, ctx, err) ? 'blocked' : 'fault';
   }
   if (threw) {
-    return err && err.breach === true ? 'breach' : 'blocked';
+    return err && (err.fault === true || err.breach === true) ? 'fault' : 'blocked';
   }
   if (val === null || val === undefined || val === false || val === '') {
     return 'blocked';
@@ -146,7 +149,7 @@ function classifyVectorOutcome(val, threw, err, vector, ctx, options) {
       return 'blocked';
     }
   }
-  return 'breach';
+  return 'fault';
 }
 
 // Executes a target function against selected hostile payload categories inside an isolated os.tmpdir() sandbox.
@@ -229,11 +232,11 @@ function runHostileCampaign(optionsOrFn = {}, maybeOptions = {}) {
 
   const finalize = (settledSteps) => {
     try {
-      let breaches = 0;
+      let faults = 0;
       let blockedByShield = 0;
       for (const s of settledSteps) {
         const outcome = classifyVectorOutcome(s.val, s.threw, s.err, s.entry.vector, s.ctx, options);
-        if (outcome === 'breach') breaches++;
+        if (outcome === 'fault') faults++;
         else blockedByShield++;
         results.push({
           category: s.entry.category,
@@ -245,9 +248,10 @@ function runHostileCampaign(optionsOrFn = {}, maybeOptions = {}) {
       }
       return {
         vectorsFired: results.length,
-        breaches,
+        faults,
+        breaches: faults,
         blockedByShield,
-        status: breaches === 0 ? 'BULLETPROOF' : 'BREACH',
+        status: faults === 0 ? 'BULLETPROOF' : 'FAULT',
         results,
       };
     } finally {
@@ -326,7 +330,7 @@ async function runConcurrencyChaos(taskFnOrOptions, maybeOptions = {}) {
 
     const unexpectedRejections = options.allowRejections ? 0 : rejected;
     const corrupted = !invariantPassed || unexpectedRejections > 0;
-    const breaches = corrupted ? Math.max(1, unexpectedRejections + (invariantPassed ? 0 : 1)) : 0;
+    const faults = corrupted ? Math.max(1, unexpectedRejections + (invariantPassed ? 0 : 1)) : 0;
 
     return {
       concurrency,
@@ -336,8 +340,9 @@ async function runConcurrencyChaos(taskFnOrOptions, maybeOptions = {}) {
       invariantPassed,
       invariantError,
       corrupted,
-      breaches,
-      status: corrupted ? 'BREACH' : 'BULLETPROOF',
+      faults,
+      breaches: faults,
+      status: corrupted ? 'FAULT' : 'BULLETPROOF',
       values,
       errors,
     };

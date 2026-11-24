@@ -31,5 +31,5 @@ Execute the real target functions in an ephemeral `os.tmpdir()` sandbox against 
 
 ## Verdict & Handoff
 
-- For every surviving breach (`BREACH`), write a deterministic unit test reproducer, log the campaign in `.edgelord.json`, and append a `redteam-breach` record to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).
-- Emit `[EDGELORD-REPORT id=<task-id> vectors=<N> breaches=<M> status=<BREACH|BULLETPROOF>]` and end with `Vectors fired:`, `Breaches / survivors:`, and `Reproducer command:`.
+- For every surviving fault, failure point, or vulnerability (`FAULT`), write a deterministic unit test reproducer, log the campaign in `.edgelord.json`, and append a `redteam-fault` record to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).
+- Emit `[EDGELORD-REPORT id=<task-id> vectors=<N> faults=<M> status=<FAULT|BULLETPROOF>]` and end with `Vectors fired:`, `Faults / failure points:`, and `Reproducer command:`.

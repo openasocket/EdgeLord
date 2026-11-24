@@ -70,7 +70,7 @@ Each line is an atomic JSON object appended by `PropellerHead`, `NeckBeard`, `Hi
 {"id":"nb-m3k9a1","timestampIso":"2026-11-22T22:50:00Z","from":"neckbeard","persona":"Ashy Larry","kind":"audit-finding","boundary":"hooks/band-import.js->proc","ePatch":"15m (12 LOC)","summary":"Enforce argument array in background watcher spawn","status":"pending"}
 {"id":"ph-a8f2c0","timestampIso":"2026-11-22T22:51:00Z","from":"propellerhead","persona":"Decomp Danny","kind":"variant-cluster","boundary":"hooks/band/dashboard.ts->serde","ePatch":"10m (6 LOC)","summary":"2 sibling template-literal newline escape variants found across dashboard generators","status":"pending"}
 {"id":"hp-u4d1e9","timestampIso":"2026-11-22T22:52:00Z","from":"hipster","persona":"Slick Sammy","kind":"ux-friction","boundary":"hooks/band-import.js->cli-in","ePatch":"20m (18 LOC)","summary":"Session Forensics table truncates prompts without hover/click drawer","status":"approved"}
-{"id":"el-r9x7b2","timestampIso":"2026-11-22T22:53:00Z","from":"edgelord","persona":"Ruckus Ronica","kind":"redteam-breach","boundary":"hooks/surface.js->fs","ePatch":"10m (4 LOC)","summary":"sanitizeArchitecture allowed self-loop flow hooks->hooks and .env module prefix","status":"resolved"}
+{"id":"el-r9x7b2","timestampIso":"2026-11-22T22:53:00Z","from":"edgelord","persona":"Ruckus Ronica","kind":"redteam-fault","isSafeGateFailure":true,"boundary":"hooks/surface.js->fs","ePatch":"10m (4 LOC)","summary":"sanitizeArchitecture allowed self-loop flow hooks->hooks and .env module prefix","status":"resolved"}
 ```
 
 ### 2.3 `.propellerhead.json` (Sole Owner: `PropellerHead` / Decomp Danny & Dani)
@@ -161,13 +161,13 @@ Stores UX/DX taste invariants, 5-second comprehension flows, accessibility/contr
 ```
 
 ### 2.6 `.edgelord.json` (Sole Owner: `EdgeLord` / Ruckus Ronica & Ron)
-Stores red-team attack vectors fired, hostile payloads, concurrency stress tests, and surviving breaches vs. verified blocks:
+Stores red-team attack vectors fired, hostile payloads, concurrency stress tests, and surviving faults/failure points vs. verified blocks (`openFaults` is the canonical counter; `hooks/campaign.js` also mirrors legacy `openBreaches` for backwards compatibility with older peer hooks):
 ```json
 {
   "shared": true,
   "persona": "ronica",
   "vectorsFired": 18,
-  "openBreaches": 0,
+  "openFaults": 0,
   "blockedByShield": 18,
   "campaigns": [
     {
@@ -240,10 +240,10 @@ Glass/CLI proof: vm.Script compilation + 4,562-session payload verified on ~/.co
 
 ### 3.5 `EdgeLord` (Ruckus Ron/Ronica) $\rightarrow$ Adversarial Red-Team & Chaos Envelope
 ```text
-[EDGELORD-REPORT id=VAL-01 vectors=4 breaches=0 status=BULLETPROOF]
+[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 status=BULLETPROOF]
 Fired hostile module names (.env:gateway(1f,0b)), invalid role enums (bad:unknownrole(1f,0b)), self-loop flows (hooks->hooks), and raw newlines in tooltip strings against surface.js and dashboard.ts. All 4 vectors blocked or sanitized.
 
 Vectors fired: 4 (.env module injection, invalid role enum, self-loop flow, unescaped script newline).
-Breaches / survivors: 0 surviving breaches (all caught by sanitizeArchitecture and vm.Script gate).
+Faults / failure points: 0 Faults (no surviving faults or vulnerabilities; all caught by sanitizeArchitecture and vm.Script gate).
 Reproducer command: node --test test/hooks.test.js
 ```

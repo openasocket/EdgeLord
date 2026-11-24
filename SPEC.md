@@ -42,7 +42,7 @@ EdgeLord/
 │   ├── edgelord-fuzz/SKILL.md       # Branch 1: Hostile input, path traversal, symlink, prototype-pollution & serializer fuzzing
 │   ├── edgelord-chaos/SKILL.md      # Branch 2: Concurrency races, double-submits, non-idempotent retries & load-envelope spikes
 │   ├── edgelord-redteam/SKILL.md    # Branch 3: Cross-tenant IDOR auth bypass, [ext]->[int] bridge escape & indirect prompt injection
-│   └── edgelord-gain/SKILL.md       # Local telemetry: vectors fired, breaches found vs. resolved, boundary survival rate
+│   └── edgelord-gain/SKILL.md       # Local telemetry: vectors fired, faults found vs. resolved, boundary survival rate
 ├── hooks/
 │   ├── claude-hooks.json            # SessionStart, SubagentStart, UserPromptSubmit, PreToolUse
 │   ├── lib.js                       # Level, persona (ron|ronica), rules loader, telemetry helpers
@@ -50,12 +50,12 @@ EdgeLord/
 │   ├── campaign.js                  # .edgelord.json reader/writer, target selector from .neckbeard.json bridges, censorship
 │   ├── guard.js                     # PreToolUse guard: blocks secrets, uncensored .edgelord.json writes, and happy-path mock cheats
 │   ├── prompt.js                    # UserPromptSubmit: /edgelord, /ruckus, /ronnie, target, persona, share, crew
-│   ├── session-start.js             # Injects EdgeLord rules + open breach count + priority [ext]->[int] targets + Crew peer summary
+│   ├── session-start.js             # Injects EdgeLord rules + open fault count + priority [ext]->[int] targets + Crew peer summary
 │   └── subagent-start.js            # Injects compact hostile-verification requirements into spawned child subagents
 ├── scripts/
 │   └── install-all.js               # 1-command cross-platform installer/updater across all 8 agent harnesses
 └── test/
-    ├── hooks.test.js                # Unit tests for hostile payload corpus, .edgelord.json censorship, inbox breach logging
+    ├── hooks.test.js                # Unit tests for hostile payload corpus, .edgelord.json censorship, inbox fault logging
     └── portable.test.js             # Parity tests for manifests, AGENTS.md === skills/edgelord/SKILL.md, forbidden terms
 ```
 
@@ -69,7 +69,7 @@ EdgeLord/
   - Supports `"persona": "ronica" | "ron"` (default `"ronica"`, toggled via `/edgelord persona ron|ronica` or `/ruckus persona ron`).
   - Reads `.neckbeard.json` `boundaries` to automatically identify high-priority **Cross-Boundary Bridge Targets (`[ext] ➔ [int]`)** (files that appear in both `boundaries.external` and `boundaries.internal`).
   - Provides deterministic hostile payload generators in `hooks/corpus.js` (`PATH_TRAVERSAL_VECTORS`, `PROTO_POLLUTION_VECTORS`, `SCRIPT_BREAKOUT_VECTORS`, `SHELL_METACHAR_VECTORS`, `PROMPT_INJECTION_VECTORS`) for automated boundary testing inside ephemeral `os.tmpdir()` sandboxes.
-  - Logs any surviving breach (`outcome: "breach"`) to `.edgelord.json` and appends a `"kind": "redteam-breach"` proposal to `.rainmaker-inbox.jsonl`.
+  - Logs any surviving fault, failure point, or vulnerability (`outcome: "fault"`, also accepting legacy `"breach"`) to `.edgelord.json` (`openFaults`, mirrored to legacy `openBreaches` for sibling Crew peer compatibility) and appends a `"kind": "redteam-fault"` proposal (`isSafeGateFailure: true`) to `.rainmaker-inbox.jsonl`.
   - Enforces strict censorship (`checkEdgelordJson`): strips and blocks any real secrets, external URLs, internal hostnames, IPv4/IPv6 addresses, emails, or absolute local paths.
 
 ---

@@ -7,4 +7,4 @@ Skills in `skills/`:
 - `edgelord-fuzz` — Branch 1: hostile input, path traversal, symlink escape, prototype-pollution, and serializer/template fuzzing.
 - `edgelord-chaos` — Branch 2: concurrency races, double-submits, non-idempotent retries, and load-envelope spike stress testing.
 - `edgelord-redteam` — Branch 3: cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection.
-- `edgelord-gain` — local red-team telemetry: vectors fired, breaches found vs. resolved, and boundary survival rate.
+- `edgelord-gain` — local red-team telemetry: vectors fired, faults found vs. resolved, and boundary survival rate.

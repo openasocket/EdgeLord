@@ -79,8 +79,9 @@ export default function registerEdgelordPi(host) {
     const badge = `${dot} 🧨 ${paint('muted', `edgelord(${persona}):`)} ${paint('text', activeLevel.toUpperCase())}`;
     const guard = readGuardStats();
     const details = [];
+    const openFaults = cfg ? Number(cfg.openFaults ?? cfg.openBreaches) || 0 : 0;
     if (cfg && cfg.vectorsFired > 0) details.push(`${cfg.vectorsFired} vec`);
-    if (cfg && cfg.openBreaches > 0) details.push(`⚠ ${cfg.openBreaches} breach`);
+    if (openFaults > 0) details.push(`⚠ ${openFaults} fault${openFaults === 1 ? '' : 's'}`);
     if (guard && guard.total > 0) details.push(`🛡️ ${guard.total} blocked`);
     const suffix = details.length ? paint('muted', ` · ${details.join(' · ')}`) : '';
     ui.setStatus('edgelord', badge + suffix);
@@ -99,8 +100,9 @@ export default function registerEdgelordPi(host) {
       if (cmd.type === 'status') {
         const cfg = readEdgelordConfig(process.cwd());
         const persona = (cfg && cfg.persona) || defaultPersona();
+        const openFaults = cfg ? Number(cfg.openFaults ?? cfg.openBreaches) || 0 : 0;
         ctx?.ui?.notify?.(
-          `EdgeLord [${activeLevel}] • ${personaDisplayName(persona)} • vectors: ${(cfg && cfg.vectorsFired) || 0} • open breaches: ${(cfg && cfg.openBreaches) || 0}`,
+          `EdgeLord [${activeLevel}] • ${personaDisplayName(persona)} • vectors: ${(cfg && cfg.vectorsFired) || 0} • open faults: ${openFaults}`,
           'info'
         );
         return;
@@ -137,7 +139,7 @@ export default function registerEdgelordPi(host) {
         const report = verifyCampaigns(process.cwd());
         renderStatusStrip(ctx);
         ctx?.ui?.notify?.(
-          `EdgeLord verify: ${report.resolved}/${report.checked} open breach(es) resolved (${report.openBreaches} remaining).`,
+          `EdgeLord verify: ${report.resolved}/${report.checked} open fault(s) resolved (${report.openFaults} remaining).`,
           'info'
         );
         return;

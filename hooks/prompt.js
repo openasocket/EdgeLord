@@ -5,7 +5,7 @@
 //   - "/edgelord target [boundary]" views or sets priority [ext]->[int] red-team target boundary
 //   - "/edgelord corpus [category]" previews built-in hostile payload vectors
 //   - "/edgelord share [on|off]" toggles git sharing of .edgelord.json
-//   - "/edgelord crew" displays 5-Character Crew status and active breaches
+//   - "/edgelord crew" displays 5-Character Crew status and active faults
 
 const {
   readInput,
@@ -111,13 +111,13 @@ function handleSubcommand(cmd, cwd) {
   }
 
   if (cmd.action === 'crew') {
-    const crewSummary = formatCrewContext(cwd) || 'No sibling Crew stores (.rainmaker.json, .propellerhead.json, .neckbeard.json, .hipster.json) initialized in this workspace yet.';
-    return `EDGELORD (Ruckus Ron / Ruckus Ronica) 5-Character Crew Status:\n${crewSummary}\n\n${formatEdgelordContext(cwd)}`;
+    const crewSummary = formatCrewContext(cwd) || 'No sibling Crew stores (.headhoncho.json, .rainmaker.json, .propellerhead.json, .neckbeard.json, .hipster.json, .infrasmith.json, .storyteller.json, .cloutchaser.json, .userchamp.json, .redline.json, .measureup.json, .dealmaker.json) initialized in this workspace yet.';
+    return `EDGELORD (Ruckus Ron / Ruckus Ronica) 13-Persona Crew Universe Status:\n${crewSummary}\n\n${formatEdgelordContext(cwd)}`;
   }
 
   if (cmd.action === 'verify') {
     const report = verifyCampaigns(cwd);
-    return `EDGELORD breach verification complete: ${report.resolved}/${report.checked} open breach(es) resolved (${report.openBreaches} remaining, ${report.inboxResolved} inbox entry/entries marked resolved).\n\n${formatEdgelordContext(cwd)}`;
+    return `EDGELORD fault verification complete: ${report.resolved}/${report.checked} open fault(s) resolved (${report.openFaults} remaining, ${report.inboxResolved} inbox entry/entries marked resolved).\n\n${formatEdgelordContext(cwd)}`;
   }
 
   if (cmd.action === 'share') {
