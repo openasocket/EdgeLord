@@ -77,10 +77,11 @@ EdgeLord walks this five-rung attack ladder against every changed boundary using
 
 - **Broken-or-Bulletproof:** Every tested boundary receives concrete hostile payloads to proactively identify failure points, faults, and vulnerabilities before production traffic hits (some of which may be security vulnerabilities that could lead to a breach, while others are concurrency races, unhandled edge cases, crashes, or retry storms). If a payload triggers an unhandled fault or bypasses a guard where it should fail closed, EdgeLord reports a `FAULT` with the exact payload, file, line number, and deterministic reproducer command; if all fail closed, it records the passing hostile test (`BULLETPROOF` / `0 Faults`). Theoretical hand-waving without a concrete payload fails this gate.
 - **No-Happy-Path-Mocks:** Hostile tests execute the real parser, sanitizer, guard, path canonicalizer, or query layer—never a mock or stub that bypasses the boundary under test. Both the skill rules and [`hooks/guard.js`](hooks/guard.js) (`findHappyPathMockCheat`) actively block test files that stub out security guards with `.mockReturnValue(null)` or `.mockReturnValue(true)`.
-- **Logged-to-Inbox:** Every campaign is recorded in [`.edgelord.json`](.edgelord.json), any surviving fault, failure point, or vulnerability is automatically appended to `.rainmaker-inbox.jsonl` (`kind: "redteam-fault"`, with `isSafeGateFailure: true` for backwards-compatible `RainMaker` P0 triage) for **`RainMaker`** (`Value Val`) to prioritize, and every turn ends with `[EDGELORD-REPORT id=...]` so **`PropellerHead`** (`Decomp Danny/Dani`) can trace the root mechanism and **`NeckBeard`** (`Ashy Larry/Lari`) can patch it.
+- **Logged-to-Inbox:** Every campaign is recorded in [`.edgelord.json`](.edgelord.json), any surviving fault, failure point, or vulnerability is automatically appended to `.rainmaker-inbox.jsonl` (`kind: "redteam-fault"`, with surviving reproducer and `isSafeGateFailure: true` for backwards-compatible `RainMaker` P0 triage) for **`RainMaker`** (`Value Val`) to prioritize, and every turn ends with `[EDGELORD-REPORT id=...]` pasting raw verbatim `stdout` + `exit code` from the isolated worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`)—never prose summaries.
+- **Cross-Model-Family Review & Max-3-Round Loop Cap (`INV-LLM-07`):** Whenever `>= 2` model families are available in Crew, EdgeLord prefers running red-team/playtest verification on a **different model family** than the builder harness. After **3 unresolved builder↔EdgeLord rounds** on a fault, EdgeLord holds release, logs the surviving reproducer (`hardBlock: true`) to `.rainmaker-inbox.jsonl`, and emits **1 `hard-block` `[CREW-PUSHBACK]` card**.
 
 > [!IMPORTANT]
-> **100% Local & Ephemeral Sandbox Safety Boundary.** All red-team fuzzing and chaos tests run locally against repository code and ephemeral temp directories (`os.tmpdir()`)—never against external networks or production hosts.
+> **100% Local & Isolated Worktree Sandbox Safety Boundary.** All red-team fuzzing and chaos tests run locally inside the thread's isolated worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`) and ephemeral temp directories (`os.tmpdir()`)—never against external networks, shared ports/databases, or production hosts.
 
 ---
 
@@ -169,8 +170,12 @@ Crew Peers [active] RainMaker(Val): Ship 2-realm topology [cut: No external deps
 Whenever `recordCampaign()` in [`hooks/campaign.js`](hooks/campaign.js) logs a surviving fault, failure point, or vulnerability (`outcome: "fault"`, also accepting legacy `"breach"`), it automatically appends a censored `"kind": "redteam-fault"` record (`isSafeGateFailure: true`) to `.rainmaker-inbox.jsonl` for **`RainMaker`** (`Value Val`) to triage and emits the deterministic wire handoff envelope defined in [`CREW_PROTOCOL.md`](CREW_PROTOCOL.md):
 
 ```text
-[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 status=BULLETPROOF]
-Fired hostile module names (.env:gateway(1f,0b)), invalid role enums, self-loop flows (hooks->hooks), and raw newlines in tooltip strings against surface.js and dashboard.ts. All 4 vectors blocked or sanitized.
+[EDGELORD-REPORT id=VAL-01 vectors=4 faults=0 round=1 status=BULLETPROOF]
+Worktree Isolation: CREW_PORT_BASE=15020 CREW_DB_PATH=.tmp/worktree-1.db | Exit code: 0
+Verifier Model Family: cross-family (verifier != builder)
+Verbatim stdout:
+✔ sanitizeArchitecture rejects .env module, invalid role enum, and self-loop flows (1.2ms)
+ℹ tests 4 | pass 4 | fail 0
 
 Vectors fired: 4 (.env module injection, invalid role enum, self-loop flow, unescaped script newline).
 Faults / failure points: 0 Faults (no surviving faults or vulnerabilities; all caught by sanitizeArchitecture and vm.Script gate).

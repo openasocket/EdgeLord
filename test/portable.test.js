@@ -124,8 +124,26 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
     'Logged-to-Inbox:',
     '.edgelord.json',
     '.rainmaker-inbox.jsonl',
+    'different model family',
+    'CREW_PORT_BASE',
+    'CREW_DB_PATH',
+    'INV-LLM-07',
+    '[CREW-PUSHBACK]',
   ]) {
     assert.ok(agents.includes(requiredPhrase), `AGENTS.md missing required phrase: ${requiredPhrase}`);
+  }
+
+  const redteamSkill = readText('skills/edgelord-redteam/SKILL.md');
+  for (const requiredRedteam of [
+    'different model family',
+    '>= 2',
+    'CREW_PORT_BASE',
+    'CREW_DB_PATH',
+    'Verbatim stdout:',
+    'INV-LLM-07',
+    '[CREW-PUSHBACK id=PB-01 from=edgelord severity=hard-block]',
+  ]) {
+    assert.ok(redteamSkill.includes(requiredRedteam), `skills/edgelord-redteam/SKILL.md missing required phrase: ${requiredRedteam}`);
   }
 });
 
