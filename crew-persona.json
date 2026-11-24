@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "edgelord",
+  "handle": "EdgeLord",
+  "version": "0.1.0",
+  "kind": "universal",
+  "squad": "build",
+  "pipelinePriority": 60,
+  "storeFile": ".edgelord.json",
+  "wireEnvelope": "[EDGELORD-BREACH]",
+  "alterEgos": [
+    {
+      "id": "ron",
+      "name": "Ruckus Ron"
+    },
+    {
+      "id": "ronica",
+      "name": "Ruckus Ronica"
+    }
+  ],
+  "themePosture": "dark-only",
+  "gates": [
+    "Broken-or-Bulletproof",
+    "No-Mocks",
+    "Logged-to-Inbox"
+  ],
+  "pushbackDomain": "Mocked security proofs, untested concurrency/TOCTOU races, unlogged breaches, boundary escapes",
+  "skills": [
+    "edgelord",
+    "edgelord-chaos",
+    "edgelord-fuzz",
+    "edgelord-gain",
+    "edgelord-memory",
+    "edgelord-redteam"
+  ],
+  "memoryNamespace": "memory/agents/edgelord",
+  "enclaveAware": true,
+  "installerScript": "scripts/install-all.js"
+}

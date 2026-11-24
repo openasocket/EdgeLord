@@ -1,25 +1,37 @@
 'use strict';
 // PreToolUse guard for EdgeLord (Ruckus Ron / Ronica).
-//   full:     blocks hard-coded secrets, uncensored .edgelord.json writes, single-owner mutations of sibling Crew stores,
-//             happy-path mock cheats that stub out the security boundary under test, and direct tampering with immutable VIBES .ai-audit/ files.
-//   paranoid: also blocks pipe-to-shell installs, disabled TLS checks, world-writable permissions, skipped git hooks, and literal credentials.
+//   full:     blocks hard-coded secrets, ALL writes/mutations under .ai-audit/**, dynamic sibling Crew &
+//             DomainCraft stores (from $CREW_CONFIG_DIR/registry/personas/*.json + 13-persona fallback) and
+//             .crew.json, uncensored .edgelord.json / .rainmaker-inbox.jsonl writes (including JSON unicode-escaped
+//             local paths \u002fUsers\u002f... and Base64-encoded secrets ghp_...), happy-path mock cheats,
+//             and Anti-Memory-Poisoning / Hard Compliance Compartment Wall breaches in $CREW_CONFIG_DIR.
+//   paranoid: also blocks pipe-to-shell installs, disabled TLS checks, world-writable permissions, skipped git hooks,
+//             and literal credentials.
 //   lite/off: does nothing.
 
 const path = require('path');
-const { readInput, readLevel, recordGuardBlock, emitDeny } = require('./lib');
-const { CREW_PIPELINE_ORDER, CREW_STORE_FILES } = require('./ensemble');
-const { checkEdgelordJson, checkCrewStoreJson } = require('./campaign');
+const { readInput, readLevel, resolveCrewConfigDir, recordGuardBlock, emitDeny } = require('./lib');
+const { CREW_PIPELINE_ORDER, CREW_STORE_FILES, getDynamicStoreFiles } = require('./ensemble');
+const {
+  stripInvisibleChars,
+  decodeJsonEscapes,
+  decodeUrlPercent,
+  findSensitiveViolation,
+  checkEdgelordJson,
+  checkCrewStoreJson,
+} = require('./campaign');
+const { UNTRUSTED_PAYLOAD_RE, REGULATED_MARKING_RE } = require('./memory');
 
 const SECRETS = [
   ['private key', /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/],
   ['AWS access key', /\b(?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{16}\b/],
-  ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/],
+  ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
   ['Stripe live key', /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/],
   ['Google API key', /\bAIza[0-9A-Za-z_-]{35}\b/],
   ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/],
   ['OpenAI API key', /\bsk-[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+/],
-  ['npm token', /\bnpm_[A-Za-z0-9]{36}\b/],
+  ['npm token', /\bnpm_[A-Za-z0-9]{20,}\b/],
 ];
 
 const GENERIC_SECRET = /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*["'`]([^"'`\s]{12,})["'`]/i;
@@ -44,11 +56,10 @@ const HAPPY_PATH_MOCK_CHEAT = new RegExp(
   `\\b[\\w$]+\\.${BOUNDARY_METHODS}\\s*=\\s*(?:(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>|(?:async\\s+)?function\\b|(?:jest|vi|sinon)\\.(?:fn|stub)\\b))`
 );
 
-function escapeRegex(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+const FILE_TOOLS = new Set(['write', 'edit', 'multiedit', 'multi_edit', 'notebookedit', 'notebook_edit', 'write_file', 'edit_file']);
+const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'terminal']);
 
-// All 12 sibling 13-Persona Crew Universe stores + read-only .crew.json (derived from canonical CREW_PIPELINE_ORDER).
+// Static built-in 12 sibling stores + .crew.json (preserved for backward-compatible exports).
 const CREW_SIBLING_STORE_FILES = Object.freeze(
   CREW_PIPELINE_ORDER.filter((id) => id !== 'edgelord').map((id) => CREW_STORE_FILES[id])
 );
@@ -56,39 +67,110 @@ const PROTECTED_SIBLING_STORES = Object.freeze([
   '.crew.json',
   ...CREW_SIBLING_STORE_FILES,
 ]);
-const CREW_SIBLING_STORE_PATTERN = PROTECTED_SIBLING_STORES.map(escapeRegex).join('|');
-const CREW_SIBLING_STORE_BASENAME_RE = new RegExp(`(?:${CREW_SIBLING_STORE_PATTERN})`);
-const CREW_SIBLING_STORE_NORM_RE = new RegExp(`[^\\s;&|"'\\x60]*(?:${CREW_SIBLING_STORE_PATTERN})`, 'g');
-const CREW_SIBLING_STORE_PATH = new RegExp(`(?:^|\\/)(?:${CREW_SIBLING_STORE_PATTERN})$`);
-const CREW_SIBLING_STORE_SHELL = new RegExp(
-  `(?:(?:>>?|>\\|)\\s*['"]?(?:[^\\s;&|'"]*\\/)?(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
-  `|\\b(?:tee|rm|rmdir|unlink|truncate|dd|shred|jq|cp|mv|touch|sponge)\\b[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
-  `|\\bsed\\b[^\\n;&|]*\\s-i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
-  `|\\bperl\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$)` +
-  `|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|['"\\s=(])(?:${CREW_SIBLING_STORE_PATTERN})(?=[\\s;&|'"\\x60)]|$))`
-);
-const EDGELORD_STORE_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv)\b[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*(?:^|\/|['"\s=(])\.edgelord\.json(?=[\s;&|'"`)]|$))/;
-const RAINMAKER_INBOX_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv)\b[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bnode\b[^\n;&|]*\s(?:-e|--eval)\b[^\n]*(?:^|\/|['"\s=(])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$))/;
 
-const VIBES_IMMUTABLE_PATH = /(?:^|\/)\.ai-audit\/(?:manifest\.json|annotations\.jsonl|audit\.db[^/]*|\.session_state\.json|\.pending[^/]*|(?:blobs|attestations|incidents|evidence|wal)(?:\/|$))/;
-const VIBES_TAMPER_SHELL = /\b(?:rm|rmdir|unlink|mv|cp|truncate|dd|shred|tee)\b[^\n;&|]*\.ai-audit(?:\/(?:manifest\.json|annotations\.jsonl|audit\.db|\.session_state\.json|blobs|attestations|incidents|evidence|wal))?(?=\s|$|[;&|"'`])|(?:>|>>)\s*['"]?[^\s;&|'"]*\.ai-audit\/(?:manifest\.json|annotations\.jsonl|audit\.db|\.session_state\.json|blobs|attestations|incidents|evidence|wal)\b|\bsed\b[^\n;&|]*\s-i\b[^\n;&|]*\.ai-audit\//;
+// Block ALL writes/mutations anywhere under .ai-audit/** (both known manifests and arbitrary/unlisted files).
+const VIBES_ANY_PATH = /(?:^|\/)\.ai-audit(?:\/|$)/i;
+const VIBES_ANY_SHELL = new RegExp(
+  '(?:(?:>>?|>\\||<>)\\s*[\'"]?(?:[^\\s;&|\'"]*\\/)?\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
+  '|\\b(?:rm|rmdir|unlink|mv|cp|truncate|dd|shred|tee|touch|chmod|chown|chattr|sponge|mkdir|ln|install|jq)\\b[^\\n;&|]*(?:^|\\/|[\'"\\s=])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
+  '|\\b(?:sed|perl|ruby)\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|[\'"\\s=])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
+  '|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|[\'"\\s=(])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$))',
+  'i'
+);
+
+const EDGELORD_STORE_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv|jq|sponge)\b[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:node|python3?)\b[^\n;&|]*\s(?:-e|--eval|-c)\b[^\n]*(?:^|\/|['"\s=(])\.edgelord\.json(?=[\s;&|'"`)]|$))/;
+const RAINMAKER_INBOX_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv|jq|sponge)\b[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:node|python3?)\b[^\n;&|]*\s(?:-e|--eval|-c)\b[^\n]*(?:^|\/|['"\s=(])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$))/;
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function lineOf(text, index) {
   return text.slice(0, index).split('\n').length;
 }
 
-function normalizePosix(p) {
-  return path.posix.normalize(String(p || '').replace(/\\/g, '/').trim());
+function normalizeTool(tool) {
+  return String(tool || '').trim().toLowerCase();
 }
 
-function findCrewStoreTamper(tool, input) {
+function isFileWriteTool(tool) {
+  return FILE_TOOLS.has(normalizeTool(tool));
+}
+
+function isShellTool(tool) {
+  return SHELL_TOOLS.has(normalizeTool(tool));
+}
+
+function extractFilePath(input) {
   const i = input || {};
-  if (tool === 'Bash') {
-    const rawCmd = String(i.command || '');
-    const normCmd = rawCmd.replace(CREW_SIBLING_STORE_NORM_RE, (m) => normalizePosix(m));
-    const m = CREW_SIBLING_STORE_SHELL.exec(normCmd);
+  return String(i.file_path || i.filePath || i.notebook_path || i.notebookPath || i.path || i.target_file || '');
+}
+
+function normalizePosix(p) {
+  let s = stripInvisibleChars(String(p || '')).trim();
+  if (!s) return '';
+  if (s.includes('\\u') || s.includes('\\U') || s.includes('\\x') || s.includes('\\X')) {
+    s = decodeJsonEscapes(s);
+  }
+  if (s.includes('%')) {
+    s = decodeUrlPercent(s);
+  }
+  return path.posix.normalize(s.replace(/\\/g, '/'));
+}
+
+function normalizeShellTokens(rawCmd) {
+  return String(rawCmd || '').replace(/[^\s;&|"'`<>]+/g, (tok) => {
+    if (!tok.includes('/') && !tok.includes('\\') && !tok.includes('%')) return tok;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(tok)) return tok;
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tok.slice(0, eqIdx))) {
+      return `${tok.slice(0, eqIdx + 1)}${normalizePosix(tok.slice(eqIdx + 1))}`;
+    }
+    return normalizePosix(tok);
+  });
+}
+
+/**
+ * Dynamically collects `.crew.json` plus every OTHER registered persona's `storeFile`
+ * from `$CREW_CONFIG_DIR/registry/personas/*.json` merged with the 13-persona fallback map.
+ */
+function getProtectedSiblingStores(env = process.env) {
+  const dynamicStores = getDynamicStoreFiles(env);
+  const storeSet = new Set(['.crew.json']);
+  for (const [id, storeFile] of Object.entries(dynamicStores)) {
+    if (id !== 'edgelord' && typeof storeFile === 'string' && storeFile) {
+      storeSet.add(storeFile);
+    }
+  }
+  return Array.from(storeSet);
+}
+
+function buildSiblingStoreRegexes(stores) {
+  const pattern = stores.map(escapeRegex).join('|');
+  return {
+    basenameRe: new RegExp(`(?:${pattern})`),
+    normRe: new RegExp(`[^\\s;&|"'\\x60]*(?:${pattern})`, 'g'),
+    pathRe: new RegExp(`(?:^|\\/)(?:${pattern})$`),
+    shellRe: new RegExp(
+      `(?:(?:>>?|>\\||<>)\\s*['"]?(?:[^\\s;&|'"]*\\/)?(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
+      `|\\b(?:tee|rm|rmdir|unlink|truncate|dd|shred|jq|cp|mv|touch|sponge|chmod|chown|ln|install)\\b[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
+      `|\\b(?:sed|perl|ruby)\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
+      `|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|['"\\s=(])(?:${pattern})(?=[\\s;&|'"\\x60)]|$))`
+    ),
+  };
+}
+
+function findCrewStoreTamper(tool, input, env = process.env) {
+  const i = input || {};
+  const stores = getProtectedSiblingStores(env);
+  const rx = buildSiblingStoreRegexes(stores);
+
+  if (isShellTool(tool)) {
+    const rawCmd = String(i.command || i.cmd || '');
+    const normCmd = normalizeShellTokens(rawCmd).replace(rx.normRe, (m) => normalizePosix(m));
+    const m = rx.shellRe.exec(normCmd);
     if (m) {
-      const storeMatch = m[0].match(CREW_SIBLING_STORE_BASENAME_RE);
+      const storeMatch = m[0].match(rx.basenameRe);
       return {
         store: storeMatch ? storeMatch[0] : 'sibling Crew store',
         where: 'this command',
@@ -97,11 +179,11 @@ function findCrewStoreTamper(tool, input) {
     }
     return null;
   }
-  if (tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') {
-    const rawPath = String(i.file_path || i.notebook_path || '');
+  if (isFileWriteTool(tool)) {
+    const rawPath = extractFilePath(i);
     if (!rawPath) return null;
     const norm = normalizePosix(rawPath);
-    if (CREW_SIBLING_STORE_PATH.test(norm)) {
+    if (rx.pathRe.test(norm)) {
       return {
         store: path.posix.basename(norm),
         where: rawPath,
@@ -113,7 +195,7 @@ function findCrewStoreTamper(tool, input) {
 }
 
 function extractShellWritePayload(cmd, targetFile) {
-  const escaped = targetFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = escapeRegex(targetFile);
   const redirectRe = new RegExp(`(?:echo|printf)\\s+(?:-[a-zA-Z]+\\s+)*(['"])([\\s\\S]*?)\\1\\s*(?:>|>>|\\|\\s*tee(?:\\s+-a)?)\\s*['"]?[^\\s;&|'"]*${escaped}\\b`);
   const m = redirectRe.exec(cmd);
   return m ? m[2] : null;
@@ -121,18 +203,53 @@ function extractShellWritePayload(cmd, targetFile) {
 
 function findVibesTamper(tool, input) {
   const i = input || {};
-  if (tool === 'Bash') {
-    const rawCmd = String(i.command || '');
-    const normCmd = rawCmd.replace(/\.ai-audit(?:\/[^\s;&|"'`]+)+/g, (m) => normalizePosix(m));
-    const m = VIBES_TAMPER_SHELL.exec(normCmd);
+  if (isShellTool(tool)) {
+    const rawCmd = String(i.command || i.cmd || '');
+    const normCmd = normalizeShellTokens(rawCmd).replace(/[^\s;&|"'`]*\.ai-audit(?:\/[^\s;&|"'`]*)*/gi, (m) => normalizePosix(m));
+    const m = VIBES_ANY_SHELL.exec(normCmd);
     if (m) return { where: 'this command', line: lineOf(normCmd, m.index) };
+    // Also detect `cd .ai-audit && <mutator>`
+    if (/\bcd\s+['"]?[^\s;&|'"]*\.ai-audit(?:\/[^\s;&|'"]*)?['"]?\s*(?:&&|;|\n)[\s\S]*?(?:>>?|\b(?:rm|mv|cp|tee|touch|sed|truncate|dd|shred|node|python3?)\b)/i.test(normCmd)) {
+      return { where: 'this command', line: 1 };
+    }
     return null;
   }
-  if (tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') {
-    const rawPath = String(i.file_path || i.notebook_path || '');
+  if (isFileWriteTool(tool)) {
+    const rawPath = extractFilePath(i);
     if (!rawPath) return null;
     const norm = normalizePosix(rawPath);
-    if (VIBES_IMMUTABLE_PATH.test(norm)) return { where: rawPath, line: 1 };
+    if (VIBES_ANY_PATH.test(norm)) return { where: rawPath, line: 1 };
+  }
+  return null;
+}
+
+function findMemoryPolicyViolation(tool, input, text, env = process.env) {
+  if (!isFileWriteTool(tool)) return null;
+  const rawPath = extractFilePath(input);
+  if (!rawPath) return null;
+  const norm = normalizePosix(rawPath);
+  const crewDir = normalizePosix(resolveCrewConfigDir(env)).replace(/\/+$/, '');
+
+  const inCrewMemory =
+    norm === `${crewDir}/memory` ||
+    norm.startsWith(`${crewDir}/memory/`) ||
+    /(?:^|\/)\.config\/crew\/memory(?:\/|$)/i.test(norm);
+  const inCrewEnclave =
+    norm === `${crewDir}/enclaves` ||
+    norm.startsWith(`${crewDir}/enclaves/`) ||
+    /(?:^|\/)enclaves\/[^/]+(?:\/|$)/i.test(norm);
+  if (!inCrewMemory && !inCrewEnclave) return null;
+
+  const isProtectedBucket = /(?:^|\/)(?:preferences\.jsonl|learned-skills\/[^/]+\.md)$/i.test(norm);
+  if (isProtectedBucket && (UNTRUSTED_PAYLOAD_RE.test(text) || /"trustTier"\s*:\s*"untrusted"/i.test(text))) {
+    return `Anti-Memory-Poisoning Gate violation (${rawPath}): untrusted external/event data cannot mutate preferences.jsonl or learned-skills/`;
+  }
+  if (inCrewMemory && !inCrewEnclave && REGULATED_MARKING_RE.test(text)) {
+    return `Hard Compliance Compartment Wall violation (${rawPath}): regulated markings (CUI//, ITAR, HIPAA-PHI, PCI-PAN) cannot be written outside enclaves/<enclave-id>/`;
+  }
+  const sens = findSensitiveViolation(text);
+  if (sens) {
+    return `Memory censorship violation (${rawPath}): sensitive value or local path [${sens.view}] ("${sens.match.slice(0, 24)}...")`;
   }
   return null;
 }
@@ -166,65 +283,115 @@ function findUnsafe(text, list) {
 
 function payload(tool, input) {
   const i = input || {};
-  switch (tool) {
-    case 'Write': return i.content;
-    case 'Edit': return i.new_string;
-    case 'MultiEdit': return (i.edits || []).map((e) => e && e.new_string).join('\n');
-    case 'NotebookEdit': return i.new_source;
-    case 'Bash': return i.command;
-    default: return '';
+  switch (normalizeTool(tool)) {
+    case 'write':
+    case 'write_file':
+      return i.content ?? i.Content ?? '';
+    case 'edit':
+    case 'edit_file':
+      return i.new_string ?? i.newString ?? i.replacement ?? '';
+    case 'multiedit':
+    case 'multi_edit':
+      return (i.edits || []).map((e) => e && (e.new_string ?? e.newString ?? e.replacement)).join('\n');
+    case 'notebookedit':
+    case 'notebook_edit':
+      return i.new_source ?? i.newSource ?? i.content ?? '';
+    case 'bash':
+    case 'shell':
+    case 'run_command':
+    case 'terminal':
+      return i.command ?? i.cmd ?? '';
+    default:
+      return '';
   }
 }
 
-function check(tool, input, level) {
+function check(tool, input, level, env = process.env) {
   if (level !== 'full' && level !== 'paranoid') return null;
 
   const vibes = findVibesTamper(tool, input);
   if (vibes) {
-    return `edgelord blocked this ${tool}: it modifies or deletes an immutable VIBES provenance or evidence artifact (${vibes.where}, line ${vibes.line}). ` +
-      'Files under .ai-audit/ (manifest.json, annotations.jsonl, blobs/, attestations/, incidents/, evidence/, audit.db) are content-addressed audit records owned by VIBES hooks and CLIs.';
+    return `edgelord blocked this ${tool}: it modifies or deletes an immutable VIBES provenance or evidence artifact under .ai-audit/** (${vibes.where}, line ${vibes.line}). ` +
+      'ALL files under .ai-audit/ are strictly read-only content-addressed audit records owned by VIBES hooks and CLIs.';
   }
 
   // Single-Owner Store Enforcement: EdgeLord only writes .edgelord.json and appends to .rainmaker-inbox.jsonl.
-  const crewTamper = findCrewStoreTamper(tool, input);
+  // Dynamically protects .crew.json, all 12 built-in sibling stores, and every registered peer/DomainCraft store.
+  const crewTamper = findCrewStoreTamper(tool, input, env);
   if (crewTamper) {
-    return `edgelord blocked this ${tool} to ${crewTamper.store}: Single-Owner Store Rule violation (${crewTamper.where}, line ${crewTamper.line}). EdgeLord (Ruckus Ronnie) is the sole writer of .edgelord.json, treats .crew.json and all 12 sibling Crew stores as read-only, and may only append fault proposals to .rainmaker-inbox.jsonl.`;
+    return `edgelord blocked this ${tool} to ${crewTamper.store}: Single-Owner Store Rule violation (${crewTamper.where}, line ${crewTamper.line}). EdgeLord (Ruckus Ronnie) is the sole writer of .edgelord.json, treats .crew.json and all sibling Crew/DomainCraft stores as read-only, and may only append fault proposals to .rainmaker-inbox.jsonl.`;
   }
 
   const text = String(payload(tool, input) || '');
   if (!text) return null;
-  const where = tool === 'Bash' ? 'this command' : `${(input && (input.file_path || input.notebook_path)) || 'this file'}`;
+  const where = isShellTool(tool) ? 'this command' : (extractFilePath(input) || 'this file');
+  const normWhere = isFileWriteTool(tool) ? normalizePosix(where) : where;
 
-  if ((tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') && /(?:^|[\\/])\.edgelord\.json$/.test(where)) {
-    const candidate = tool === 'Write' ? text : JSON.stringify({ patch: text });
-    const badCfg = checkEdgelordJson(candidate);
-    if (badCfg) {
-      return `edgelord blocked this ${tool} to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
+  const memViolation = findMemoryPolicyViolation(tool, input, text, env);
+  if (memViolation) {
+    return `edgelord blocked this ${tool}: ${memViolation}.`;
+  }
+
+  if (isFileWriteTool(tool) && /(?:^|\/)\.edgelord\.json$/i.test(normWhere)) {
+    const tNorm = normalizeTool(tool);
+    if (tNorm === 'write' || tNorm === 'write_file') {
+      const badCfg = checkEdgelordJson(text);
+      if (badCfg) {
+        return `edgelord blocked this ${tool} to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
+      }
+    } else {
+      const violation = findSensitiveViolation(text);
+      if (violation) {
+        return `edgelord blocked this ${tool} to .edgelord.json: sensitive value or absolute path/URL [${violation.view}] ("${violation.match.slice(0, 24)}...") in .edgelord.json. Keep .edgelord.json strictly censored.`;
+      }
     }
   }
 
-  if ((tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') && /(?:^|[\\/])\.rainmaker-inbox\.jsonl$/.test(where)) {
-    const candidate = tool === 'Write' ? text : JSON.stringify({ patch: text });
-    const badCrew = checkCrewStoreJson(candidate, where);
-    if (badCrew) {
-      return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: ${badCrew}. Crew inbox records must never contain secrets, URLs, internal hostnames, IPs, or absolute local paths.`;
+  if (isFileWriteTool(tool) && /(?:^|\/)\.rainmaker-inbox\.jsonl$/i.test(normWhere)) {
+    const tNorm = normalizeTool(tool);
+    if (tNorm === 'write' || tNorm === 'write_file') {
+      const badCrew = checkCrewStoreJson(text, normWhere);
+      if (badCrew) {
+        return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: ${badCrew}. Crew inbox records must never contain secrets, URLs, internal hostnames, IPs, or absolute local paths.`;
+      }
+    } else {
+      const violation = findSensitiveViolation(text);
+      if (violation) {
+        return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: contains a URL, internal hostname, IP address, email, secret, or absolute local path [${violation.view}]. Crew inbox records must stay strictly censored.`;
+      }
     }
   }
 
-  if (tool === 'Bash') {
-    const normCmd = text.replace(/[^\s;&|"'`]*\.(?:edgelord\.json|rainmaker-inbox\.jsonl)/g, (m) => normalizePosix(m));
+  if (isShellTool(tool)) {
+    const normCmd = normalizeShellTokens(text).replace(/[^\s;&|"'`]*\.(?:edgelord\.json|rainmaker-inbox\.jsonl)/g, (m) => normalizePosix(m));
     if (EDGELORD_STORE_SHELL.test(normCmd)) {
       const inlinePayload = extractShellWritePayload(normCmd, '.edgelord.json');
-      const badCfg = (inlinePayload !== null ? checkEdgelordJson(inlinePayload) : null) ||
-        checkEdgelordJson(JSON.stringify({ command: text }));
+      let badCfg = null;
+      if (inlinePayload !== null) {
+        badCfg = checkEdgelordJson(inlinePayload);
+      }
+      if (!badCfg) {
+        const violation = findSensitiveViolation(text);
+        if (violation) {
+          badCfg = `sensitive value or absolute path/URL [${violation.view}] ("${violation.match.slice(0, 24)}...") in .edgelord.json`;
+        }
+      }
       if (badCfg) {
         return `edgelord blocked this Bash write to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
       }
     }
     if (RAINMAKER_INBOX_SHELL.test(normCmd)) {
       const inlinePayload = extractShellWritePayload(normCmd, '.rainmaker-inbox.jsonl');
-      const badCrew = (inlinePayload !== null ? checkCrewStoreJson(inlinePayload, '.rainmaker-inbox.jsonl') : null) ||
-        checkCrewStoreJson(JSON.stringify({ command: text }), '.rainmaker-inbox.jsonl');
+      let badCrew = null;
+      if (inlinePayload !== null) {
+        badCrew = checkCrewStoreJson(inlinePayload, '.rainmaker-inbox.jsonl');
+      }
+      if (!badCrew) {
+        const violation = findSensitiveViolation(text);
+        if (violation) {
+          badCrew = `contains a URL, internal hostname, IP address, email, secret, or absolute local path [${violation.view}]`;
+        }
+      }
       if (badCrew) {
         return `edgelord blocked this Bash write to .rainmaker-inbox.jsonl: ${badCrew}. Crew inbox records must never contain secrets, URLs, internal hostnames, IPs, or absolute local paths.`;
       }
@@ -243,7 +410,7 @@ function check(tool, input, level) {
   }
 
   if (level === 'paranoid') {
-    const unsafe = findUnsafe(text, tool === 'Bash' ? UNSAFE_SHELL : UNSAFE_CODE);
+    const unsafe = findUnsafe(text, isShellTool(tool) ? UNSAFE_SHELL : UNSAFE_CODE);
     if (unsafe) {
       return `edgelord (paranoid) blocked this ${tool}: ${unsafe.kind} (${where}, line ${unsafe.line}).`;
     }
@@ -254,10 +421,12 @@ function check(tool, input, level) {
 module.exports = {
   CREW_SIBLING_STORE_FILES,
   PROTECTED_SIBLING_STORES,
+  getProtectedSiblingStores,
   check,
   findSecret,
   findVibesTamper,
   findCrewStoreTamper,
+  findMemoryPolicyViolation,
   findHappyPathMockCheat,
   payload,
 };
@@ -266,19 +435,21 @@ if (require.main === module) {
   (async () => {
     if (process.env.EDGELORD_GUARD === '0') return;
     const input = await readInput();
-    const reason = check(input.tool_name, input.tool_input, readLevel(input.session_id));
+    const reason = check(input.tool_name, input.tool_input, readLevel(input.session_id), process.env);
     if (reason) {
       const kind = reason.includes('VIBES')
         ? 'vibes-tamper'
         : reason.includes('Single-Owner')
           ? 'single-owner'
-          : reason.includes('.edgelord.json') || reason.includes('.rainmaker-inbox.jsonl')
-            ? 'config-censor'
-            : reason.includes('No-Happy-Path-Mocks')
-              ? 'mock-cheat'
-              : reason.includes('(paranoid)')
-                ? 'unsafe-op'
-                : 'secret';
+          : reason.includes('Memory') || reason.includes('Compartment')
+            ? 'memory-policy'
+            : reason.includes('.edgelord.json') || reason.includes('.rainmaker-inbox.jsonl')
+              ? 'config-censor'
+              : reason.includes('No-Happy-Path-Mocks')
+                ? 'mock-cheat'
+                : reason.includes('(paranoid)')
+                  ? 'unsafe-op'
+                  : 'secret';
       recordGuardBlock(input.session_id, kind, input.cwd || process.cwd());
       emitDeny(reason);
     }

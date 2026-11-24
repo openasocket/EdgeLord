@@ -1,5 +1,6 @@
 'use strict';
-// Shared by every edgelord hook: levels, persona (ron|ronica), per-session state, guard telemetry counters, hook I/O.
+// Shared by every edgelord hook: levels, persona (ron|ronica), per-session state, unified $CREW_CONFIG_DIR,
+// atomic writes, token budgeting, guard telemetry counters, and hook I/O.
 // Zero external dependencies, no network calls, writes only its own state files.
 
 const fs = require('fs');
@@ -7,9 +8,18 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const {
+  CORE_PERSONA_PRIORITIES,
+  OFFICIAL_CORE_IDS,
   CREW_PIPELINE_ORDER,
   CREW_STORE_FILES,
   getHomeDir,
+  resolveCrewConfigDir,
+  getPersonaRegistryDir,
+  validatePersonaDescriptor,
+  loadRegisteredPersonas,
+  getAllKnownPersonas,
+  getDynamicPipelineOrder,
+  getDynamicStoreFiles,
   detectCrewEnsemble,
   formatEnsembleRules,
 } = require('./ensemble');
@@ -37,11 +47,40 @@ function personaDisplayName(persona) {
 }
 
 function configBase(env = process.env) {
-  return env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  const safeEnv = env || process.env;
+  return safeEnv.XDG_CONFIG_HOME || path.join(getHomeDir(safeEnv), '.config');
+}
+
+function crewConfigDir(env = process.env) {
+  return resolveCrewConfigDir(env);
 }
 
 function claudeDir(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const safeEnv = env || process.env;
+  return safeEnv.CLAUDE_CONFIG_DIR || path.join(getHomeDir(safeEnv), '.claude');
+}
+
+function estimateTokens(text) {
+  const s = String(text == null ? '' : text);
+  return s ? Math.ceil(s.length / 4) : 0;
+}
+
+function truncateToTokenBudget(text, maxTokens) {
+  const s = String(text == null ? '' : text);
+  if (!s || !Number.isFinite(maxTokens) || maxTokens <= 0) return '';
+  const maxChars = Math.max(1, Math.floor(maxTokens * 4));
+  if (s.length <= maxChars) return s;
+  if (maxChars <= 3) return s.slice(0, maxChars);
+  return s.slice(0, maxChars - 3).trimEnd() + '...';
+}
+
+let atomicFileNonce = 0;
+
+function atomicWriteFile(targetFile, content, options = { mode: 0o600 }) {
+  fs.mkdirSync(path.dirname(targetFile), { recursive: true, mode: 0o700 });
+  const tmpFile = `${targetFile}.${process.pid}.${Date.now()}-${++atomicFileNonce}.tmp`;
+  fs.writeFileSync(tmpFile, content, options);
+  fs.renameSync(tmpFile, targetFile);
 }
 
 function defaultLevel(env = process.env) {
@@ -179,7 +218,7 @@ function rules(level, persona = DEFAULT_PERSONA) {
     body = 'If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.';
   }
   const display = personaDisplayName(persona);
-  return `EDGELORD MODE ACTIVE (${display}), level: ${level}. Switch with /edgelord, /ruckus, /ronnie, $edgelord, or @edgelord, then lite, full, paranoid, or off.\n\n${body.trim()}`;
+  return `EDGELORD MODE ACTIVE (${display}), level: ${level}. Switch: /edgelord|/ruckus|/ronnie [lite|full|paranoid|off].\n\n${body.trim()}`;
 }
 
 module.exports = {
@@ -197,16 +236,29 @@ module.exports = {
   readLevel,
   writeLevel,
   configBase,
+  crewConfigDir,
+  resolveCrewConfigDir,
+  getPersonaRegistryDir,
   claudeDir,
+  estimateTokens,
+  truncateToTokenBudget,
+  atomicWriteFile,
   recordGuardBlock,
   readGuardStats,
   readInput,
   emitContext,
   emitDeny,
   rules,
+  CORE_PERSONA_PRIORITIES,
+  OFFICIAL_CORE_IDS,
   CREW_PIPELINE_ORDER,
   CREW_STORE_FILES,
   getHomeDir,
+  validatePersonaDescriptor,
+  loadRegisteredPersonas,
+  getAllKnownPersonas,
+  getDynamicPipelineOrder,
+  getDynamicStoreFiles,
   detectCrewEnsemble,
   formatEnsembleRules,
 };

@@ -26,6 +26,7 @@ const {
   formatEdgelordContext,
   formatCrewContext,
 } = require('../hooks/campaign.js');
+const { formatCompactMemoryDigest, handleMemoryCommand } = require('../hooks/memory.js');
 
 export function parseEdgelordCommand(rawInput, currentLevel = DEFAULT_LEVEL) {
   const trimmed = String(rawInput || '').trim();
@@ -39,6 +40,7 @@ export function parseEdgelordCommand(rawInput, currentLevel = DEFAULT_LEVEL) {
   if (verb === 'status') return { type: 'status' };
   if (verb === 'crew') return { type: 'crew' };
   if (verb === 'verify') return { type: 'verify' };
+  if (verb === 'memory') return { type: 'memory', value: trimmed.slice(parts[0].length).trim() || 'inspect' };
   if (verb === 'persona') {
     const p = normalizePersona(parts[1]);
     return p ? { type: 'persona', value: p } : { type: 'invalid' };
@@ -144,6 +146,10 @@ export default function registerEdgelordPi(host) {
         );
         return;
       }
+      if (cmd.type === 'memory') {
+        ctx?.ui?.notify?.(handleMemoryCommand(cmd.value, process.cwd(), process.env), 'info');
+        return;
+      }
       if (cmd.type === 'share') {
         const shared = cmd.value === 'on';
         writeEdgelordConfig(process.cwd(), { shared });
@@ -151,7 +157,7 @@ export default function registerEdgelordPi(host) {
         ctx?.ui?.notify?.(`Git sharing of .edgelord.json ${shared ? 'enabled' : 'disabled (moved local)'}.`, 'info');
         return;
       }
-      ctx?.ui?.notify?.('Usage: /edgelord [lite|full|paranoid|off|persona ron|ronica|target <boundary>|verify|crew|share on|off]', 'warning');
+      ctx?.ui?.notify?.('Usage: /edgelord [lite|full|paranoid|off|persona ron|ronica|target <boundary>|verify|crew|memory|share on|off]', 'warning');
     },
   };
 
@@ -159,7 +165,7 @@ export default function registerEdgelordPi(host) {
     host.registerCommand(mainCmd, commandSpec);
   }
 
-  for (const skillCmd of ['edgelord-fuzz', 'edgelord-chaos', 'edgelord-redteam', 'edgelord-gain']) {
+  for (const skillCmd of ['edgelord-fuzz', 'edgelord-chaos', 'edgelord-redteam', 'edgelord-gain', 'edgelord-memory']) {
     host.registerCommand(skillCmd, {
       description: `Run /skill:${skillCmd}`,
       handler: (args, ctx) => {
@@ -202,6 +208,10 @@ export default function registerEdgelordPi(host) {
     try {
       const projCtx = formatEdgelordContext(cwd, process.env, { includeCrew: ensembleInfo.isEnsembleLeader });
       if (projCtx) parts.push(projCtx);
+    } catch {}
+    try {
+      const memCtx = formatCompactMemoryDigest(cwd, {}, process.env);
+      if (memCtx) parts.push(memCtx);
     } catch {}
     const bundle = parts.join('\n\n');
     if (evt?.systemPromptOptions?.sections && typeof evt.systemPromptOptions.sections === 'object') {

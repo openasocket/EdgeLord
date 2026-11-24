@@ -1,11 +1,13 @@
 'use strict';
-// SubagentStart: hand spawned subagents the EdgeLord ruleset (adapted for Ensemble coexistence when 2+ Crew plugins
-// are installed), active persona, priority [ext]->[int] bridge targets, and Crew peer summary (if Ensemble Leader).
+// SubagentStart: hand spawned subagents the EdgeLord ruleset (adapted for Ensemble coexistence),
+// active persona, priority [ext]->[int] bridge targets, Crew peer summary (if Ensemble Leader),
+// and compact $CREW_CONFIG_DIR 3-Tier Memory digest (when populated).
 // EDGELORD_SUBAGENTS=0 turns this off.
 
 const { readInput, readLevel, defaultPersona, emitContext, rules } = require('./lib');
 const { detectCrewEnsemble, formatEnsembleRules } = require('./ensemble');
 const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
+const { formatCompactMemoryDigest } = require('./memory');
 
 (async () => {
   if (process.env.EDGELORD_SUBAGENTS === '0') return;
@@ -22,6 +24,11 @@ const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
   try {
     const ctx = formatEdgelordContext(cwd, process.env, { includeCrew: ensembleInfo.isEnsembleLeader });
     if (ctx) text += '\n\n' + ctx;
+  } catch { /* best-effort */ }
+
+  try {
+    const memDigest = formatCompactMemoryDigest(cwd, {}, process.env);
+    if (memDigest) text += '\n\n' + memDigest;
   } catch { /* best-effort */ }
 
   emitContext('SubagentStart', text);

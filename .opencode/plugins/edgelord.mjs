@@ -12,6 +12,7 @@ const require = createRequire(import.meta.url);
 const { defaultLevel, defaultPersona, normalizeLevel, rules, detectCrewEnsemble, formatEnsembleRules } = require('../../hooks/lib.js');
 const { handleSubcommand, parseCommand } = require('../../hooks/prompt.js');
 const { readEdgelordConfig, formatEdgelordContext } = require('../../hooks/campaign.js');
+const { formatCompactMemoryDigest } = require('../../hooks/memory.js');
 
 let sessionLevel = defaultLevel();
 
@@ -24,6 +25,10 @@ function assembleContextPayload(workspaceRoot = process.cwd()) {
   try {
     const ctxBlock = formatEdgelordContext(workspaceRoot, process.env, { includeCrew: ensembleInfo.isEnsembleLeader });
     if (ctxBlock) blocks.push(ctxBlock);
+  } catch {}
+  try {
+    const memBlock = formatCompactMemoryDigest(workspaceRoot, {}, process.env);
+    if (memBlock) blocks.push(memBlock);
   } catch {}
   return blocks.join('\n\n');
 }

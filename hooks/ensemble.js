@@ -1,39 +1,36 @@
 'use strict';
-// 13-Persona Universal Crew Singleton vs. Multi-Peer Ensemble Coexistence (`hooks/ensemble.js`)
-//
-// 1. Singleton / Solo Persona (1 persona detected, or CREW_SOLO_PERSONA=edgelord):
-//    - Emits the full solo EdgeLord ruleset and mandatory 3-line footer unchanged.
-// 2. Multi-Peer Ensemble (2+ Crew personas detected across any of the 8 harness plugin roots
-//    or repo-local `.{id}.json` stores):
-//    - Elects a single deterministic Ensemble Leader using the exact 13-persona
-//      `CREW_PIPELINE_ORDER` from Crew/docs/11 §4.1 & CREW_PROTOCOL.md:
-//      headhoncho -> rainmaker -> propellerhead -> neckbeard -> hipster -> edgelord ->
-//      infrasmith -> storyteller -> cloutchaser -> userchamp -> redline -> measureup -> dealmaker
-//    - Adapts "End every reply with ..." to domain-routed Ensemble mode so active
-//      personas never stack competing reply footers at once.
-//    - Gates the `[Crew Universe Ensemble Active: ...]` banner and shared
-//      `Crew Peers [active]` summary to `isEnsembleLeader === true` so each is
-//      emitted once per session.
+// Dynamic Self-Describing Persona Discovery & Singleton vs. Multi-Peer Ensemble Coexistence (`hooks/ensemble.js`)
+// Implements Crew/docs/11 §4.1 & §4.5:
+//   - Built-in 13-persona fallback map (headhoncho:10 .. dealmaker:130)
+//   - Dynamic drop-in presence discovery from `$CREW_CONFIG_DIR/registry/personas/*.json`
+//   - Anti-hijack invariants on load: reject symlinks, > 32768B files, invalid JSON, prototype keys,
+//     secrets/URLs/local paths, invalid IDs (!/^[a-z][a-z0-9-]{1,47}$/), reserved IDs, and
+//     storeFile !== "." + id + ".json"; clamp non-core/unsigned pipelinePriority < 200 to 200
+//   - Deterministic sort across ANY N personas by (pipelinePriority ASC, id ASC)
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const CREW_PIPELINE_ORDER = [
-  'headhoncho',
-  'rainmaker',
-  'propellerhead',
-  'neckbeard',
-  'hipster',
-  'edgelord',
-  'infrasmith',
-  'storyteller',
-  'cloutchaser',
-  'userchamp',
-  'redline',
-  'measureup',
-  'dealmaker',
-];
+const CORE_PERSONA_PRIORITIES = Object.freeze({
+  headhoncho: 10,
+  rainmaker: 20,
+  propellerhead: 30,
+  neckbeard: 40,
+  hipster: 50,
+  edgelord: 60,
+  infrasmith: 70,
+  storyteller: 80,
+  cloutchaser: 90,
+  userchamp: 100,
+  redline: 110,
+  measureup: 120,
+  dealmaker: 130,
+});
+
+const CREW_PIPELINE_ORDER = Object.keys(CORE_PERSONA_PRIORITIES);
+
+const OFFICIAL_CORE_IDS = new Set(CREW_PIPELINE_ORDER);
 
 const CREW_STORE_FILES = Object.freeze(
   CREW_PIPELINE_ORDER.reduce((acc, id) => {
@@ -42,8 +39,40 @@ const CREW_STORE_FILES = Object.freeze(
   }, {})
 );
 
+const MAX_DESCRIPTOR_BYTES = 32768;
+const PERSONA_ID_RE = /^[a-z][a-z0-9-]{1,47}$/;
+const RESERVED_PERSONA_IDS = new Set(['crew', 'ai-audit', 'rainmaker-inbox', 'env', 'git']);
+
+// Built dynamically so zero literal local-home path substrings exist in tracked source files.
+const LOCAL_ROOTS_PATTERN = '(?:' + ['Users', 'home', 'private', 'var\\/folders', 'root', 'Volumes'].join('|') + ')';
+const DESCRIPTOR_SENSITIVE_RE = new RegExp(
+  '(?:' +
+    '(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis(?:s)?):\\/\\/\\S+' +
+    '|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----' +
+    '|\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b' +
+    '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\\b' +
+    '|(?:^|[\\s"\'(=:,\\[{])\\/' + LOCAL_ROOTS_PATTERN + '\\/[^\\s"\'<>),\\]]+' +
+    '|(?:^|[\\s"\'(=:,\\[{])~(?:[A-Za-z0-9._-]+)?\\/[^\\s"\'<>),\\]]+' +
+    '|\\b[A-Za-z]:(?:\\\\+|\\/)[^\\s"\'<>),\\]]+' +
+    '|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b' +
+    '|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b' +
+  ')',
+  'i'
+);
+
 function getHomeDir(env = process.env) {
   return (env && (env.HOME || env.USERPROFILE)) || os.homedir();
+}
+
+function resolveCrewConfigDir(env = process.env) {
+  const safeEnv = env || process.env;
+  const raw = typeof safeEnv.CREW_CONFIG_DIR === 'string' ? safeEnv.CREW_CONFIG_DIR.trim() : '';
+  if (raw) return path.resolve(raw);
+  return path.join(getHomeDir(safeEnv), '.config', 'crew');
+}
+
+function getPersonaRegistryDir(env = process.env) {
+  return path.join(resolveCrewConfigDir(env), 'registry', 'personas');
 }
 
 function safeExists(targetPath) {
@@ -63,17 +92,245 @@ function safeReadDirLower(dirPath) {
   }
 }
 
+function collectDescriptorStrings(value, out = [], depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return out;
+  if (typeof value === 'string') {
+    out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDescriptorStrings(item, out, depth + 1);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const key of Object.keys(value)) {
+      out.push(key);
+      collectDescriptorStrings(value[key], out, depth + 1);
+    }
+  }
+  return out;
+}
+
+function hasUnsafeDescriptorText(rawText, parsedObj) {
+  if (typeof rawText === 'string' && DESCRIPTOR_SENSITIVE_RE.test(rawText)) return true;
+  if (parsedObj) {
+    const strings = collectDescriptorStrings(parsedObj);
+    for (const s of strings) {
+      if (DESCRIPTOR_SENSITIVE_RE.test(s)) return true;
+    }
+  }
+  return false;
+}
+
+function comparePersonaEntries(a, b) {
+  if (a.pipelinePriority !== b.pipelinePriority) {
+    return a.pipelinePriority - b.pipelinePriority;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Validates and normalizes a §4.5 persona descriptor object, enforcing all anti-hijack invariants.
+ * Returns normalized descriptor or null if invalid/rejected.
+ */
+function validatePersonaDescriptor(rawObj, options = {}) {
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return null;
+  if (
+    Object.prototype.hasOwnProperty.call(rawObj, '__proto__') ||
+    Object.prototype.hasOwnProperty.call(rawObj, 'constructor') ||
+    Object.prototype.hasOwnProperty.call(rawObj, 'prototype')
+  ) {
+    return null;
+  }
+
+  if (rawObj.schemaVersion !== undefined && rawObj.schemaVersion !== 1) return null;
+
+  const id = typeof rawObj.id === 'string' ? rawObj.id.trim() : '';
+  if (!PERSONA_ID_RE.test(id) || RESERVED_PERSONA_IDS.has(id)) return null;
+  if (options.expectedId && id !== options.expectedId) return null;
+
+  const expectedStoreFile = `.${id}.json`;
+  if (typeof rawObj.storeFile !== 'string' || rawObj.storeFile !== expectedStoreFile) return null;
+  if (rawObj.storeFile === '.crew.json' || rawObj.storeFile.includes('.ai-audit')) return null;
+
+  if (hasUnsafeDescriptorText(options.rawText || '', rawObj)) return null;
+
+  const kind = typeof rawObj.kind === 'string' && rawObj.kind.trim()
+    ? rawObj.kind.trim().toLowerCase()
+    : 'domaincraft';
+  const isOfficialCore = OFFICIAL_CORE_IDS.has(id) && kind === 'universal';
+
+  let rawPriority = Number(rawObj.pipelinePriority);
+  if (!Number.isFinite(rawPriority)) {
+    rawPriority = isOfficialCore ? CORE_PERSONA_PRIORITIES[id] : 200;
+  } else {
+    rawPriority = Math.floor(rawPriority);
+  }
+
+  let pipelinePriority = rawPriority;
+  let clamped = false;
+  if (!isOfficialCore) {
+    if (pipelinePriority < 200) {
+      pipelinePriority = 200;
+      clamped = true;
+    }
+  } else if (pipelinePriority < CORE_PERSONA_PRIORITIES[id]) {
+    pipelinePriority = CORE_PERSONA_PRIORITIES[id];
+    clamped = true;
+  }
+
+  return {
+    schemaVersion: 1,
+    id,
+    handle: typeof rawObj.handle === 'string' && rawObj.handle.trim() ? rawObj.handle.trim() : id,
+    version: typeof rawObj.version === 'string' && rawObj.version.trim() ? rawObj.version.trim() : '0.1.0',
+    kind,
+    squad: typeof rawObj.squad === 'string' && rawObj.squad.trim() ? rawObj.squad.trim() : 'domain',
+    pipelinePriority,
+    storeFile: expectedStoreFile,
+    wireEnvelope: typeof rawObj.wireEnvelope === 'string' ? rawObj.wireEnvelope.trim() : '',
+    alterEgos: Array.isArray(rawObj.alterEgos) ? rawObj.alterEgos : [],
+    themePosture: typeof rawObj.themePosture === 'string' ? rawObj.themePosture.trim() : 'dark-only',
+    gates: Array.isArray(rawObj.gates) ? rawObj.gates.filter((g) => typeof g === 'string') : [],
+    pushbackDomain: typeof rawObj.pushbackDomain === 'string' ? rawObj.pushbackDomain.trim() : '',
+    skills: Array.isArray(rawObj.skills) ? rawObj.skills.filter((s) => typeof s === 'string') : [],
+    memoryNamespace:
+      typeof rawObj.memoryNamespace === 'string' && rawObj.memoryNamespace.trim()
+        ? rawObj.memoryNamespace.trim()
+        : `memory/agents/${id}`,
+    enclaveAware: Boolean(rawObj.enclaveAware),
+    installerScript:
+      typeof rawObj.installerScript === 'string' ? rawObj.installerScript.trim() : 'scripts/install-all.js',
+    clamped,
+    registered: Boolean(options.registered),
+  };
+}
+
+/**
+ * Loads all valid §4.5 persona descriptors from `$CREW_CONFIG_DIR/registry/personas/*.json`.
+ * Strictly enforces anti-hijack invariants: rejects symlinks, > 32768B files, invalid JSON,
+ * invalid IDs, mismatched filenames, invalid storeFile, and clamps non-core priorities < 200 to 200.
+ */
+function loadRegisteredPersonas(env = process.env) {
+  const registryDir = getPersonaRegistryDir(env);
+  const loaded = new Map();
+
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(registryDir);
+  } catch {
+    return loaded;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return loaded;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(registryDir).sort();
+  } catch {
+    return loaded;
+  }
+
+  for (const fileName of entries) {
+    if (!fileName.endsWith('.json')) continue;
+    const expectedId = fileName.slice(0, -'.json'.length);
+    if (!PERSONA_ID_RE.test(expectedId) || RESERVED_PERSONA_IDS.has(expectedId)) continue;
+
+    const fullPath = path.join(registryDir, fileName);
+    let st;
+    try {
+      st = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    if (st.size <= 0 || st.size > MAX_DESCRIPTOR_BYTES) continue;
+
+    let rawText;
+    try {
+      rawText = fs.readFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_DESCRIPTOR_BYTES) continue;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      continue;
+    }
+
+    const valid = validatePersonaDescriptor(parsed, {
+      expectedId,
+      rawText,
+      registered: true,
+    });
+    if (valid) {
+      loaded.set(valid.id, valid);
+    }
+  }
+
+  return loaded;
+}
+
+/**
+ * Returns the merged, deterministically sorted catalog of all known personas:
+ * built-in 13-persona fallback map merged with validated drop-in `$CREW_CONFIG_DIR/registry/personas/*.json`.
+ */
+function getAllKnownPersonas(env = process.env) {
+  const catalog = new Map();
+  for (const id of CREW_PIPELINE_ORDER) {
+    catalog.set(id, {
+      schemaVersion: 1,
+      id,
+      handle: id,
+      version: '0.1.0',
+      kind: 'universal',
+      squad: id === 'headhoncho' ? 'governance' : 'universal',
+      pipelinePriority: CORE_PERSONA_PRIORITIES[id],
+      storeFile: CREW_STORE_FILES[id],
+      clamped: false,
+      registered: false,
+    });
+  }
+
+  const registered = loadRegisteredPersonas(env);
+  for (const [id, descriptor] of registered.entries()) {
+    catalog.set(id, descriptor);
+  }
+
+  return Array.from(catalog.values()).sort(comparePersonaEntries);
+}
+
+function getDynamicPipelineOrder(env = process.env) {
+  return getAllKnownPersonas(env).map((p) => p.id);
+}
+
+function getDynamicStoreFiles(env = process.env) {
+  const out = {};
+  for (const p of getAllKnownPersonas(env)) {
+    out[p.id] = p.storeFile;
+  }
+  return out;
+}
+
 function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = process.env) {
   const safeEnv = env || process.env;
   const normalizedSelf = String(selfId || '').toLowerCase().trim();
+  const knownPersonas = getAllKnownPersonas(safeEnv);
+  const catalogById = new Map(knownPersonas.map((p) => [p.id, p]));
+  const peerOrder = knownPersonas.map((p) => p.id);
 
   if (
     safeEnv.CREW_SOLO_PERSONA &&
     String(safeEnv.CREW_SOLO_PERSONA).toLowerCase().trim() === normalizedSelf
   ) {
+    const selfEntry = catalogById.get(normalizedSelf);
     return {
       selfId: normalizedSelf,
       installedPeers: normalizedSelf ? [normalizedSelf] : [],
+      peerOrder: normalizedSelf ? [normalizedSelf] : [],
+      peers: selfEntry ? [selfEntry] : [],
       isEnsemble: false,
       isEnsembleLeader: true,
       leaderId: normalizedSelf,
@@ -101,7 +358,7 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   );
 
   const detected = new Set();
-  if (CREW_PIPELINE_ORDER.includes(normalizedSelf)) {
+  if (catalogById.has(normalizedSelf)) {
     detected.add(normalizedSelf);
   }
 
@@ -122,7 +379,15 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   const copilotInstalledEntries = safeReadDirLower(path.join(copilotRoot, 'installed-plugins'));
   const copilotPluginsEntries = safeReadDirLower(path.join(copilotRoot, 'plugins'));
 
-  for (const id of CREW_PIPELINE_ORDER) {
+  for (const meta of knownPersonas) {
+    const id = meta.id;
+
+    // 0. Drop-in Presence Registry ($CREW_CONFIG_DIR/registry/personas/<id>.json)
+    if (meta.registered) {
+      detected.add(id);
+      continue;
+    }
+
     // 1. Claude Code (.claude)
     if (claudeEnabled && claudeEnabled[`${id}@${id}`] === true) {
       detected.add(id);
@@ -217,12 +482,15 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
     }
 
     // 9. Repo-local single-owner store (.{id}.json)
-    if (cwd && safeExists(path.join(cwd, CREW_STORE_FILES[id]))) {
+    if (cwd && safeExists(path.join(cwd, meta.storeFile))) {
       detected.add(id);
     }
   }
 
-  const installedPeers = CREW_PIPELINE_ORDER.filter((id) => detected.has(id));
+  const activeDescriptors = knownPersonas
+    .filter((p) => detected.has(p.id))
+    .sort(comparePersonaEntries);
+  const installedPeers = activeDescriptors.map((p) => p.id);
   const leaderId = installedPeers[0] || normalizedSelf;
   const isEnsemble = installedPeers.length >= 2;
   const isEnsembleLeader = leaderId === normalizedSelf;
@@ -230,6 +498,8 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   return {
     selfId: normalizedSelf,
     installedPeers,
+    peerOrder,
+    peers: activeDescriptors,
     isEnsemble,
     isEnsembleLeader,
     leaderId,
@@ -253,7 +523,7 @@ function formatEnsembleRules(rawRulesText, ensembleInfo) {
       : '';
     const header =
       `[Crew Universe Ensemble Active: ${peers}]\n` +
-      'Multiple Crew Universe personas are active in unison on this harness. Route each task to its owning domain specialist and apply each active persona\'s 3 Gates without stacking competing footers (Governance: HeadHoncho; Build: RainMaker, PropellerHead, NeckBeard, Hipster, EdgeLord; Ship & Run: InfraSmith, UserChamp, RedLine; Growth: StoryTeller, CloutChaser, MeasureUp, DealMaker). Emit only the 3-line footer of the persona owning the primary task domain.\n\n';
+      'Multiple Crew Universe personas are active in unison on this harness. Route each task to its owning domain specialist and apply each active persona\'s 3 Gates without stacking competing footers (Governance: HeadHoncho; Build: RainMaker, PropellerHead, NeckBeard, Hipster, EdgeLord; Ship & Run: InfraSmith, UserChamp, RedLine; Growth: StoryTeller, CloutChaser, MeasureUp, DealMaker; plus active DomainCraft specialists). Emit only the 3-line footer of the persona owning the primary task domain.\n\n';
     return header + adapted;
   }
 
@@ -261,9 +531,21 @@ function formatEnsembleRules(rawRulesText, ensembleInfo) {
 }
 
 module.exports = {
+  CORE_PERSONA_PRIORITIES,
+  OFFICIAL_CORE_IDS,
   CREW_PIPELINE_ORDER,
   CREW_STORE_FILES,
+  MAX_DESCRIPTOR_BYTES,
+  PERSONA_ID_RE,
+  RESERVED_PERSONA_IDS,
   getHomeDir,
+  resolveCrewConfigDir,
+  getPersonaRegistryDir,
+  validatePersonaDescriptor,
+  loadRegisteredPersonas,
+  getAllKnownPersonas,
+  getDynamicPipelineOrder,
+  getDynamicStoreFiles,
   detectCrewEnsemble,
   formatEnsembleRules,
 };
