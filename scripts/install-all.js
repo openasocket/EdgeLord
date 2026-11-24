@@ -9,6 +9,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const {
+  MAX_DESCRIPTOR_BYTES,
+  resolveCrewConfigDir,
+  validatePersonaDescriptor,
+} = require('../hooks/ensemble');
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO_SLUG = 'openasocket/EdgeLord';
@@ -20,9 +25,11 @@ const SYNC_ITEMS = [
   'README.md',
   'SPEC.md',
   'CREW_PROTOCOL.md',
+  'crew-persona.json',
   'package.json',
   'plugin.json',
   'gemini-extension.json',
+  '.crew',
   '.claude-plugin',
   '.codex-plugin',
   '.github',
@@ -34,6 +41,120 @@ const SYNC_ITEMS = [
   'hooks',
   'assets',
 ];
+
+let presenceWriteNonce = 0;
+
+function readAndValidatePersonaManifest(rootDir = ROOT) {
+  const manifestPath = path.join(rootDir, 'crew-persona.json');
+  const st = fs.lstatSync(manifestPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('crew-persona.json must be a regular file (not a symlink)');
+  }
+  if (st.size <= 0 || st.size > MAX_DESCRIPTOR_BYTES) {
+    throw new Error(`crew-persona.json exceeds ${MAX_DESCRIPTOR_BYTES}-byte limit`);
+  }
+  const rawText = fs.readFileSync(manifestPath, 'utf8');
+  const parsed = JSON.parse(rawText);
+  const validated = validatePersonaDescriptor(parsed, { expectedId: 'edgelord', rawText });
+  if (!validated) {
+    throw new Error('crew-persona.json failed §4.5 schema or anti-hijack validation');
+  }
+  return {
+    schemaVersion: 1,
+    id: validated.id,
+    handle: validated.handle,
+    version: validated.version,
+    kind: validated.kind,
+    squad: validated.squad,
+    pipelinePriority: validated.pipelinePriority,
+    storeFile: validated.storeFile,
+    wireEnvelope: validated.wireEnvelope,
+    alterEgos: validated.alterEgos,
+    themePosture: validated.themePosture,
+    gates: validated.gates,
+    pushbackDomain: validated.pushbackDomain,
+    skills: validated.skills,
+    memoryNamespace: validated.memoryNamespace,
+    enclaveAware: validated.enclaveAware,
+    installerScript: validated.installerScript,
+  };
+}
+
+function assertNotSymlinkIfExists(targetPath, label) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symlink (${label}): ${targetPath}`);
+    }
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function registerPersonaPresence(opts = {}) {
+  const env = opts.env || process.env;
+  const dryRun = Boolean(opts.dryRun);
+  const rootDir = opts.rootDir || ROOT;
+  const manifest = readAndValidatePersonaManifest(rootDir);
+  const crewDir = resolveCrewConfigDir(env);
+  const registryDir = path.join(crewDir, 'registry');
+  const personasDir = path.join(registryDir, 'personas');
+  const targetFile = path.join(personasDir, `${manifest.id}.json`);
+  const presenceFile = path.join(registryDir, 'presence.jsonl');
+
+  if (dryRun) {
+    return {
+      harness: 'Crew Presence Registry',
+      detected: true,
+      targetFile,
+      presenceFile,
+      action: `would register ${manifest.id} -> ${targetFile}`,
+    };
+  }
+
+  assertNotSymlinkIfExists(crewDir, 'CREW_CONFIG_DIR');
+  assertNotSymlinkIfExists(registryDir, 'registry dir');
+  assertNotSymlinkIfExists(personasDir, 'personas dir');
+  assertNotSymlinkIfExists(targetFile, 'persona descriptor');
+  assertNotSymlinkIfExists(presenceFile, 'presence.jsonl');
+
+  fs.mkdirSync(personasDir, { recursive: true, mode: 0o700 });
+
+  const descriptorPayload = JSON.stringify(manifest, null, 2) + '\n';
+  if (Buffer.byteLength(descriptorPayload, 'utf8') > MAX_DESCRIPTOR_BYTES) {
+    throw new Error(`Persona descriptor exceeds ${MAX_DESCRIPTOR_BYTES}-byte limit`);
+  }
+  const tmpFile = path.join(
+    personasDir,
+    `.${manifest.id}.${process.pid}.${Date.now()}-${++presenceWriteNonce}.tmp`
+  );
+  fs.writeFileSync(tmpFile, descriptorPayload, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpFile, targetFile);
+
+  const eventRecord = {
+    tsIso: new Date().toISOString(),
+    event: 'installed',
+    id: manifest.id,
+    handle: manifest.handle,
+    version: manifest.version,
+    pipelinePriority: manifest.pipelinePriority,
+    storeFile: manifest.storeFile,
+  };
+  const eventLine = JSON.stringify(eventRecord).replace(/[\r\n]/g, '') + '\n';
+  if (Buffer.byteLength(eventLine, 'utf8') >= 4096) {
+    throw new Error('Presence JSONL event exceeds 4096-byte limit');
+  }
+  fs.appendFileSync(presenceFile, eventLine, { encoding: 'utf8', mode: 0o600 });
+
+  return {
+    harness: 'Crew Presence Registry',
+    detected: true,
+    targetFile,
+    presenceFile,
+    action: `registered ${manifest.id} -> ${targetFile}`,
+  };
+}
 
 function readCurrentVersion() {
   try {
@@ -124,9 +245,13 @@ function getLatestCommitSha() {
  * supporting both single-line and multi-line arrays and collapsing duplicate `enabled` keys under `[plugins]`.
  */
 function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
+  const safePluginId = String(pluginId || '').trim();
+  if (!/^[a-z0-9-]+$/.test(safePluginId)) {
+    throw new Error(`Invalid Grok plugin ID "${pluginId}": must match ^[a-z0-9-]+$`);
+  }
   const text = String(tomlContent || '');
   if (!/^\[plugins\]\s*$/m.test(text)) {
-    return (text.trimEnd() ? text.trimEnd() + '\n\n' : '') + `[plugins]\nenabled = ["${pluginId}"]\n`;
+    return (text.trimEnd() ? text.trimEnd() + '\n\n' : '') + `[plugins]\nenabled = ["${safePluginId}"]\n`;
   }
 
   const lines = text.split('\n');
@@ -166,7 +291,7 @@ function mergeGrokEnabledPluginsToml(tomlContent, pluginId = 'edgelord') {
     }
   }
 
-  collected.add(pluginId);
+  collected.add(safePluginId);
   const formattedArray = `enabled = [${[...collected].map((p) => `"${p}"`).join(', ')}]`;
 
   // Pass 2: rewrite [plugins] with a single canonical enabled = [...] line.
@@ -515,6 +640,7 @@ function syncAllHarnesses(options = {}) {
   };
 
   const opts = { env, dryRun };
+  const presenceRegistry = registerPersonaPresence(opts);
   const results = [
     syncClaudeCode(bins.claude, home, version, commitSha, opts),
     syncCodex(bins.codex, home, version, opts),
@@ -523,12 +649,14 @@ function syncAllHarnesses(options = {}) {
     syncGeminiCli(bins.gemini, home, version, opts),
     syncCopilotCli(bins.copilot, version, opts),
     ...syncPiAndOpenCode(bins, home, version, opts),
+    presenceRegistry,
   ];
 
   return {
     version,
     platform: `${process.platform} (${os.arch()})`,
     dryRun,
+    presenceRegistry,
     results,
   };
 }
@@ -540,12 +668,16 @@ function formatSyncReport(report) {
   ];
   for (const r of report.results) {
     const icon = r.detected ? '✓' : '○';
-    const name = r.harness.padEnd(20, ' ');
+    const name = r.harness.padEnd(22, ' ');
     lines.push(`  ${icon} ${name} : ${r.action}`);
   }
   lines.push('─'.repeat(86));
-  const updatedCount = report.results.filter((r) => r.detected).length;
-  lines.push(`  Harnesses updated : ${updatedCount} / ${report.results.length} compatible agent harnesses detected`);
+  const harnessResults = report.results.filter((r) => r.harness !== 'Crew Presence Registry');
+  const updatedCount = harnessResults.filter((r) => r.detected).length;
+  lines.push(`  Harnesses updated : ${updatedCount} / ${harnessResults.length} compatible agent harnesses detected`);
+  if (report.presenceRegistry) {
+    lines.push(`  Presence registry : ${report.presenceRegistry.targetFile}${report.dryRun ? ' (dry-run, not written)' : ''}`);
+  }
   return lines.join('\n');
 }
 
@@ -566,6 +698,8 @@ if (require.main === module) {
 module.exports = {
   findBinaryOnPath,
   mergeGrokEnabledPluginsToml,
+  readAndValidatePersonaManifest,
+  registerPersonaPresence,
   syncAllHarnesses,
   formatSyncReport,
 };

@@ -1,10 +1,10 @@
 {
   "shared": true,
   "persona": "ronica",
-  "vectorsFired": 82,
+  "vectorsFired": 108,
   "openFaults": 0,
   "openBreaches": 0,
-  "blockedByShield": 82,
+  "blockedByShield": 108,
   "campaigns": [
     {
       "id": "RT-01",
@@ -66,6 +66,13 @@
       "id": "RT-09",
       "targetBoundary": "hooks/ensemble.js->fs,env",
       "vector": "Verify 13-persona CREW_PIPELINE_ORDER parity (headhoncho ahead of rainmaker), 8-harness coexistence, and single-owner guard on all 12 sibling stores and .crew.json",
+      "outcome": "blocked",
+      "reproducer": "node --test test/hooks.test.js"
+    },
+    {
+      "id": "RT-10",
+      "targetBoundary": "hooks/guard.js,hooks/ensemble.js,hooks/memory.js->fs,serde,env",
+      "vector": "Verify §4.5 dynamic persona registry anti-hijack invariants (symlinks, >32KiB, priority clamping, storeFile spoofing), all 5 guard vectors (aiM, aiU, sib, uEs, b64), and §4.3 3-tier memory enclave/poisoning gates",
       "outcome": "blocked",
       "reproducer": "node --test test/hooks.test.js"
     }

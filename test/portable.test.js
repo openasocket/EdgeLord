@@ -51,6 +51,8 @@ test('required SPEC.md repository layout exists', () => {
     'LICENSE',
     'SPEC.md',
     'CREW_PROTOCOL.md',
+    'crew-persona.json',
+    '.crew/sparks.example.yaml',
     'package.json',
     'plugin.json',
     'gemini-extension.json',
@@ -72,11 +74,13 @@ test('required SPEC.md repository layout exists', () => {
     'skills/edgelord-chaos/SKILL.md',
     'skills/edgelord-redteam/SKILL.md',
     'skills/edgelord-gain/SKILL.md',
+    'skills/edgelord-memory/SKILL.md',
     'hooks/claude-hooks.json',
     'hooks/lib.js',
     'hooks/ensemble.js',
     'hooks/corpus.js',
     'hooks/campaign.js',
+    'hooks/memory.js',
     'hooks/guard.js',
     'hooks/prompt.js',
     'hooks/session-start.js',
@@ -174,6 +178,9 @@ test('shared pitch across all 8-harness manifests and zero local paths', () => {
     'skills/edgelord-chaos/SKILL.md',
     'skills/edgelord-redteam/SKILL.md',
     'skills/edgelord-gain/SKILL.md',
+    'skills/edgelord-memory/SKILL.md',
+    'crew-persona.json',
+    '.crew/sparks.example.yaml',
     'agents/edgelord.md',
     'agents/edgelord-redteam.md',
   ];
@@ -208,6 +215,8 @@ test('user-facing docs, skills, agents, and templates use proactive fault/failur
     'skills/edgelord-chaos/SKILL.md',
     'skills/edgelord-redteam/SKILL.md',
     'skills/edgelord-gain/SKILL.md',
+    'skills/edgelord-memory/SKILL.md',
+    '.crew/sparks.example.yaml',
     'agents/edgelord.md',
     'agents/edgelord-redteam.md',
   ];
@@ -226,5 +235,45 @@ test('user-facing docs, skills, agents, and templates use proactive fault/failur
       assert.strictEqual(re.test(text), false, `${rel} must not contain deprecated breach framing matching ${re}`);
     }
   }
+});
+
+test('crew-persona.json matches locked §4.5 self-describing schema and actual skills/ directories', () => {
+  const pkg = readJson('package.json');
+  const manifest = readJson('crew-persona.json');
+  const actualSkills = fs
+    .readdirSync(p('skills'), { withFileTypes: true })
+    .filter((ent) => ent.isDirectory())
+    .map((ent) => ent.name)
+    .sort();
+
+  assert.strictEqual(manifest.schemaVersion, 1);
+  assert.strictEqual(manifest.id, 'edgelord');
+  assert.strictEqual(manifest.handle, 'EdgeLord');
+  assert.strictEqual(manifest.version, pkg.version);
+  assert.strictEqual(manifest.kind, 'universal');
+  assert.strictEqual(manifest.squad, 'build');
+  assert.strictEqual(manifest.pipelinePriority, 60);
+  assert.strictEqual(manifest.storeFile, '.edgelord.json');
+  assert.strictEqual(manifest.wireEnvelope, '[EDGELORD-BREACH]');
+  assert.deepStrictEqual(manifest.alterEgos, [
+    { id: 'ron', name: 'Ruckus Ron' },
+    { id: 'ronica', name: 'Ruckus Ronica' },
+  ]);
+  assert.strictEqual(manifest.themePosture, 'dark-only');
+  assert.deepStrictEqual(manifest.gates, ['Broken-or-Bulletproof', 'No-Mocks', 'Logged-to-Inbox']);
+  assert.strictEqual(
+    manifest.pushbackDomain,
+    'Mocked security proofs, untested concurrency/TOCTOU races, unlogged breaches, boundary escapes'
+  );
+  assert.deepStrictEqual([...manifest.skills].sort(), actualSkills);
+  assert.strictEqual(manifest.memoryNamespace, 'memory/agents/edgelord');
+  assert.strictEqual(manifest.enclaveAware, true);
+  assert.strictEqual(manifest.installerScript, 'scripts/install-all.js');
+
+  const sparks = readText('.crew/sparks.example.yaml');
+  assert.ok(sparks.includes('engine: crew-spark'));
+  assert.ok(sparks.includes('persona: edgelord'));
+  assert.ok(sparks.includes('delta_only: true'));
+  assert.ok(!/crew cue/i.test(sparks), 'must never brand Crew Spark as Crew Cue');
 });
 

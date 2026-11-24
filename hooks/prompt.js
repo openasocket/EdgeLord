@@ -27,11 +27,16 @@ const {
   formatEdgelordContext,
 } = require('./campaign');
 const { getCorpusForCategory, CATEGORIES } = require('./corpus');
+const { handleMemoryCommand } = require('./memory');
 
 function parseCommand(prompt) {
   const raw = String(prompt || '').trim();
   const p = raw.toLowerCase();
   if (/^(stop edgelord|edgelord off|ruckus off|ronnie off)\b/.test(p)) return 'off';
+  const memBranch = raw.match(/^[/@$](?:edgelord(?::edgelord)?|ruckus|ronnie)-memory(?:\s+([\s\S]+))?$/i);
+  if (memBranch) {
+    return { action: 'memory', value: (memBranch[1] || 'inspect').trim() };
+  }
   if (/^[/@$](?:edgelord(?::edgelord)?|ruckus|ronnie)-(fuzz|chaos|redteam|gain)(?:\s|$)/i.test(raw)) {
     const branchMatch = raw.match(/-(fuzz|chaos|redteam|gain)/i);
     return { action: 'branch', value: branchMatch ? branchMatch[1].toLowerCase() : 'redteam' };
@@ -54,6 +59,7 @@ function parseCommand(prompt) {
     if (sub === 'crew') return { action: 'crew' };
     if (sub === 'verify') return { action: 'verify' };
     if (sub === 'share') return { action: 'share', value: '' };
+    if (sub === 'memory') return { action: 'memory', value: 'inspect' };
     return 'unknown';
   }
 
@@ -72,6 +78,7 @@ function parseCommand(prompt) {
   }
   if (sub === 'crew') return { action: 'crew' };
   if (sub === 'verify') return { action: 'verify' };
+  if (sub === 'memory') return { action: 'memory', value: rest.slice(tokens[0].length).trim() };
   if (sub === 'share') {
     const mode = tokens[1].toLowerCase();
     return mode === 'on' || mode === 'off' ? { action: 'share', value: mode } : 'unknown';
@@ -79,7 +86,7 @@ function parseCommand(prompt) {
   return 'unknown';
 }
 
-function handleSubcommand(cmd, cwd) {
+function handleSubcommand(cmd, cwd, env = process.env) {
   if (cmd.action === 'persona') {
     const cfg = readEdgelordConfig(cwd);
     if (!cmd.value) {
@@ -131,6 +138,10 @@ function handleSubcommand(cmd, cwd) {
     return shared
       ? `EDGELORD sharing enabled: sanitized red-team campaigns written to .edgelord.json (ready to commit to git). Confirm in one short line.\n\n${formatEdgelordContext(cwd)}`
       : 'EDGELORD sharing disabled: .edgelord.json moved to local storage (~/.config/edgelord/projects/) and added to .git/info/exclude. Confirm in one short line.';
+  }
+
+  if (cmd.action === 'memory') {
+    return handleMemoryCommand(cmd.value || 'inspect', cwd, env);
   }
 
   if (cmd.action === 'branch') {
