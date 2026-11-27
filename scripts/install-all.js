@@ -9,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { syncCursorHarness, mergeCursorHooksJson } = require('./cursor-sync');
 const {
   MAX_DESCRIPTOR_BYTES,
   resolveCrewConfigDir,
@@ -31,6 +32,8 @@ const SYNC_ITEMS = [
   'gemini-extension.json',
   '.crew',
   '.claude-plugin',
+  '.cursor-plugin',
+  'rules',
   '.codex-plugin',
   '.github',
   '.grok-plugin',
@@ -649,6 +652,7 @@ function syncAllHarnesses(options = {}) {
     syncGeminiCli(bins.gemini, home, version, opts),
     syncCopilotCli(bins.copilot, version, opts),
     ...syncPiAndOpenCode(bins, home, version, opts),
+    syncCursorHarness({ rootDir: ROOT, pluginId: 'edgelord', version, env, home, dryRun, syncItems: SYNC_ITEMS }),
     presenceRegistry,
   ];
 
@@ -696,6 +700,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  syncCursorHarness,
+  mergeCursorHooksJson,
   findBinaryOnPath,
   mergeGrokEnabledPluginsToml,
   readAndValidatePersonaManifest,
