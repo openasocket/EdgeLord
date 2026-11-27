@@ -16,7 +16,7 @@ EdgeLord/
 ├── README.md                        # Product documentation, badge, 3 branches, 3 gates, install guide
 ├── SPEC.md                          # This Maestro build specification
 ├── CREW_PROTOCOL.md                 # 5-Character Crew wire protocol & state/memory specification
-├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.1.1")
+├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.1.2")
 ├── plugin.json                      # Root plugin manifest
 ├── gemini-extension.json            # Gemini CLI manifest
 ├── .claude-plugin/

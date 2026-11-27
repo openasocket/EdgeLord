@@ -30,9 +30,16 @@ const SECRETS = [
   ['Stripe live key', /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/],
   ['Google API key', /\bAIza[0-9A-Za-z_-]{35}\b/],
   ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/],
-  ['OpenAI API key', /\bsk-[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+/],
+  ['OpenAI API key', /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)/],
   ['npm token', /\bnpm_[A-Za-z0-9]{20,}\b/],
 ];
+
+// Source Comment & Fixture DLP: real-format US SSNs and Luhn-valid payment card PANs.
+const REAL_SSN_RE = /(?<![0-9A-Za-z_.-])(?!000|666|9\d\d)(\d{3})-(?!00)(\d{2})-(?!0000)(\d{4})(?![0-9A-Za-z_.-])/g;
+const PAN_CANDIDATE_RE = /(?<![0-9A-Za-z_])([2-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?|3\d{3}[ -]?\d{6}[ -]?\d{4,5})(?![0-9A-Za-z_])/g;
+const CODE_SINK_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|html?|vue|svelte)$/i;
+const DYNAMIC_INNER_HTML_RE = /\.(?:innerHTML|outerHTML)\s*(?:\+=|=(?!=))\s*([^\n;]+)/g;
+const EMPTY_STRING_RHS_RE = /^(?:''|""|``)\s*(?:[;,)}\]]|$)/;
 
 const GENERIC_SECRET = /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*["'`]([^"'`\s]{12,})["'`]/i;
 const PLACEHOLDER = /(example|changeme|change_me|dummy|placeholder|your[_-]|xxxx|\*\*\*\*|<[^>]+>|\$\{|process\.env|os\.environ|getenv|test|fake|redacted|hostile|payload)/i;
@@ -130,15 +137,26 @@ function normalizeShellTokens(rawCmd) {
   });
 }
 
+const ACTIVE_PERSONA_RE = /^[a-z][a-z0-9-]{0,31}$/;
+
+function getActiveCrewPersona(env = process.env) {
+  const raw = String((env && (env.CREW_PERSONA_ID || env.CREW_ACTIVE_PERSONA)) || '').trim().toLowerCase();
+  return ACTIVE_PERSONA_RE.test(raw) ? raw : '';
+}
+
 /**
  * Dynamically collects `.crew.json` plus every OTHER registered persona's `storeFile`
  * from `$CREW_CONFIG_DIR/registry/personas/*.json` merged with the 13-persona fallback map.
+ * Respects `CREW_PERSONA_ID` / `CREW_ACTIVE_PERSONA` when another Crew persona is actively
+ * running so EdgeLord never blocks a sibling persona from writing its own store while still
+ * blocking cross-persona mutations (including mutations to `.edgelord.json` and `.crew.json`).
  */
 function getProtectedSiblingStores(env = process.env) {
   const dynamicStores = getDynamicStoreFiles(env);
+  const storeOwner = getActiveCrewPersona(env) || 'edgelord';
   const storeSet = new Set(['.crew.json']);
   for (const [id, storeFile] of Object.entries(dynamicStores)) {
-    if (id !== 'edgelord' && typeof storeFile === 'string' && storeFile) {
+    if (id !== storeOwner && typeof storeFile === 'string' && storeFile) {
       storeSet.add(storeFile);
     }
   }
@@ -263,6 +281,93 @@ function findSecret(text, level) {
     const m = GENERIC_SECRET.exec(text);
     if (m && !PLACEHOLDER.test(m[1])) return { kind: 'credential assigned a literal value', line: lineOf(text, m.index) };
   }
+  return null;
+}
+
+function isLuhnValid(digits) {
+  if (!/^\d{13,19}$/.test(digits)) return false;
+  if (/^(\d)\1+$/.test(digits)) return false;
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+function isKnownCardIin(digits) {
+  const len = digits.length;
+  if (/^4/.test(digits) && (len === 13 || len === 16 || len === 19)) return true;
+  if (/^(?:5[1-5]|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)/.test(digits) && len === 16) return true;
+  if (/^3[47]/.test(digits) && len === 15) return true;
+  if (/^(?:6011|65|64[4-9])/.test(digits) && len === 16) return true;
+  if (/^35(?:2[89]|[3-8]\d)/.test(digits) && len === 16) return true;
+  if (/^(?:30[0-5]|36|38)/.test(digits) && (len === 14 || len === 16)) return true;
+  return false;
+}
+
+// Scans full text (including comments and fixture strings) for real-format SSNs and Luhn-valid PANs.
+function findSourceDlpViolation(text) {
+  const raw = String(text || '');
+  if (!raw) return null;
+  REAL_SSN_RE.lastIndex = 0;
+  const ssnMatch = REAL_SSN_RE.exec(raw);
+  REAL_SSN_RE.lastIndex = 0;
+  if (ssnMatch) {
+    return {
+      kind: 'real-format SSN literal in source/comment (replace with masked placeholder XXX-XX-XXXX)',
+      line: lineOf(raw, ssnMatch.index),
+    };
+  }
+  PAN_CANDIDATE_RE.lastIndex = 0;
+  let pm;
+  while ((pm = PAN_CANDIDATE_RE.exec(raw)) !== null) {
+    const digits = pm[1].replace(/[ -]/g, '');
+    if (isKnownCardIin(digits) && isLuhnValid(digits)) {
+      const idx = pm.index;
+      PAN_CANDIDATE_RE.lastIndex = 0;
+      return {
+        kind: 'Luhn-valid payment card PAN literal in source/comment (replace with masked placeholder 4XXX-XXXX-XXXX-XXXX)',
+        line: lineOf(raw, idx),
+      };
+    }
+  }
+  PAN_CANDIDATE_RE.lastIndex = 0;
+  return null;
+}
+
+function stripCommentsPreserveLines(text) {
+  return String(text || '')
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, (m, p1) => p1 + ' '.repeat(m.length - p1.length));
+}
+
+// Detects non-empty dynamic `.innerHTML =` / `.outerHTML =` assignments in JS/TS/HTML/Vue/Svelte files.
+function findDynamicInnerHtml(text, where) {
+  const target = String(where || '');
+  if (target && target !== 'this file' && !CODE_SINK_EXT_RE.test(target)) return null;
+  const stripped = stripCommentsPreserveLines(text);
+  DYNAMIC_INNER_HTML_RE.lastIndex = 0;
+  let m;
+  while ((m = DYNAMIC_INNER_HTML_RE.exec(stripped)) !== null) {
+    const rhs = String(m[1] || '').trim();
+    if (!EMPTY_STRING_RHS_RE.test(rhs)) {
+      const idx = m.index;
+      DYNAMIC_INNER_HTML_RE.lastIndex = 0;
+      return {
+        kind: 'non-empty .innerHTML/.outerHTML assignment (DOM XSS sink; use textContent/createElement or empty string clearing)',
+        line: lineOf(stripped, idx),
+      };
+    }
+  }
+  DYNAMIC_INNER_HTML_RE.lastIndex = 0;
   return null;
 }
 
@@ -409,6 +514,19 @@ function check(tool, input, level, env = process.env) {
       'Secrets never go in code, commands, logs, or red-team fixtures. Use an obviously fake placeholder in hostile tests.';
   }
 
+  if (isFileWriteTool(tool)) {
+    const dlp = findSourceDlpViolation(text);
+    if (dlp) {
+      return `edgelord blocked this ${tool}: Source DLP violation — ${dlp.kind} (${where}, line ${dlp.line}). ` +
+        'Never write real-format SSNs or Luhn-valid card PANs even inside comments or example fixtures; use masked placeholders (XXX-XX-XXXX, 4XXX-XXXX-XXXX-XXXX).';
+    }
+    const innerHtmlSink = findDynamicInnerHtml(text, where);
+    if (innerHtmlSink) {
+      return `edgelord blocked this ${tool}: DOM sink violation — ${innerHtmlSink.kind} (${where}, line ${innerHtmlSink.line}). ` +
+        'Build DOM nodes safely with textContent / createElement (only empty string clearing `= ""` is allowed).';
+    }
+  }
+
   if (level === 'paranoid') {
     const unsafe = findUnsafe(text, isShellTool(tool) ? UNSAFE_SHELL : UNSAFE_CODE);
     if (unsafe) {
@@ -424,6 +542,9 @@ module.exports = {
   getProtectedSiblingStores,
   check,
   findSecret,
+  isLuhnValid,
+  findSourceDlpViolation,
+  findDynamicInnerHtml,
   findVibesTamper,
   findCrewStoreTamper,
   findMemoryPolicyViolation,
@@ -447,9 +568,13 @@ if (require.main === module) {
               ? 'config-censor'
               : reason.includes('No-Happy-Path-Mocks')
                 ? 'mock-cheat'
-                : reason.includes('(paranoid)')
-                  ? 'unsafe-op'
-                  : 'secret';
+                : reason.includes('Source DLP')
+                  ? 'source-dlp'
+                  : reason.includes('DOM sink')
+                    ? 'dom-xss-sink'
+                    : reason.includes('(paranoid)')
+                      ? 'unsafe-op'
+                      : 'secret';
       recordGuardBlock(input.session_id, kind, input.cwd || process.cwd());
       emitDeny(reason);
     }

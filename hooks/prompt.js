@@ -15,9 +15,19 @@ const {
   normalizePersona,
   personaDisplayName,
   DEFAULT_PERSONA,
+  stateDir,
   emitContext,
   rules,
 } = require('./lib');
+const {
+  detectCrewEnsemble,
+  shouldDeferSessionStart,
+  matchesPersonaIntent,
+  isPersonaHydrated,
+  markPersonaHydrated,
+  clearPersonaHydrated,
+} = require('./ensemble');
+const { buildFullEdgelordContext } = require('./session-start');
 const {
   readEdgelordConfig,
   writeEdgelordConfig,
@@ -157,14 +167,31 @@ function handleSubcommand(cmd, cwd, env = process.env) {
 async function main() {
   const input = await readInput();
   const cmd = parseCommand(input.prompt);
-  if (!cmd) return;
   const id = input.session_id;
   const cwd = input.cwd || process.cwd();
   const current = readLevel(id);
+  const sDir = stateDir();
+
+  if (!cmd) {
+    if (current === 'off') return;
+    const ensembleInfo = detectCrewEnsemble('edgelord', cwd, process.env);
+    if (
+      shouldDeferSessionStart(ensembleInfo, process.env) &&
+      !isPersonaHydrated('edgelord', id, sDir) &&
+      matchesPersonaIntent('edgelord', input.prompt)
+    ) {
+      markPersonaHydrated('edgelord', id, sDir);
+      const hydrated = buildFullEdgelordContext(input, process.env, ensembleInfo, current);
+      if (hydrated) emitContext('UserPromptSubmit', hydrated);
+    }
+    return;
+  }
+
   const cfg = readEdgelordConfig(cwd);
   const persona = (cfg && cfg.persona) || DEFAULT_PERSONA;
 
   if (typeof cmd === 'object' && cmd.action) {
+    markPersonaHydrated('edgelord', id, sDir);
     emitContext('UserPromptSubmit', handleSubcommand(cmd, cwd));
     return;
   }
@@ -179,6 +206,11 @@ async function main() {
 
   const next = cmd === 'on' ? (current === 'off' ? 'full' : current) : cmd;
   writeLevel(id, next);
+  if (next === 'off') {
+    clearPersonaHydrated('edgelord', id, sDir);
+  } else {
+    markPersonaHydrated('edgelord', id, sDir);
+  }
   emitContext(
     'UserPromptSubmit',
     next === 'off'

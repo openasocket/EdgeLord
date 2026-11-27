@@ -540,8 +540,11 @@ test('UserPromptSubmit command parser and subcommands (/edgelord, /ruckus, /ronn
 });
 
 test('SessionStart and SubagentStart hook executables emit valid JSON context', () => {
+  const soloHookEnv = { ...process.env, CREW_SOLO_PERSONA: 'edgelord' };
+  delete soloHookEnv.EDGELORD_SUBAGENTS;
   const sessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'test-sess-1', cwd: path.join(__dirname, '..') }),
+    env: soloHookEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -552,6 +555,7 @@ test('SessionStart and SubagentStart hook executables emit valid JSON context', 
 
   const subRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'subagent-start.js')], {
     input: JSON.stringify({ session_id: 'test-sess-1', cwd: path.join(__dirname, '..') }),
+    env: soloHookEnv,
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -893,9 +897,37 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
   assert.ok(!ensRules.includes('End every reply with'));
   assert.ok(ensRules.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with the vectors fired, the faults or failure points found, and the reproducer command.'));
 
+  // Lazy default: non-leader EdgeLord defers on SessionStart (0 bytes) and hydrates ONCE on red-team/fuzz prompt
+  const lazyEnsRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-lazy', cwd: ensCwd }),
+    env: ensEnv,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(lazyEnsRes.status, 0);
+  assert.strictEqual(lazyEnsRes.stdout.trim(), '');
+
+  const unrelatedPromptRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'prompt.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-lazy', cwd: ensCwd, prompt: 'rename README heading' }),
+    env: ensEnv,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(unrelatedPromptRes.stdout.trim(), '');
+
+  const redteamPromptRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'prompt.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-lazy', cwd: ensCwd, prompt: 'fuzz this parser for path traversal and IDOR' }),
+    env: ensEnv,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  const redteamHydrated = JSON.parse(redteamPromptRes.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(redteamHydrated.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with'));
+
+  // Explicit CREW_EAGER_LOAD=1 emits adapted rules on SessionStart
   const ensSessionRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
-    env: ensEnv,
+    env: { ...ensEnv, CREW_EAGER_LOAD: '1' },
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -904,8 +936,17 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
   assert.ok(ensSessionCtx.includes('When acting as the lead specialist for this domain (or when invoked directly via its slash command / subagent), end your reply with'));
   assert.ok(!ensSessionCtx.includes('Crew Peers [active]'), 'Non-leader EdgeLord must not duplicate Crew Peers [active] summary');
 
+  // SubagentStart skips Explore and injects full on matching edgelord-redteam subagent
+  const exploreSubRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'subagent-start.js')], {
+    input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd, agent_type: 'Explore' }),
+    env: ensEnv,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(exploreSubRes.stdout.trim(), '');
+
   const ensSubRes = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'subagent-start.js')], {
-    input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd }),
+    input: JSON.stringify({ session_id: 'ens-sess-1', cwd: ensCwd, agent_type: 'edgelord-redteam' }),
     env: ensEnv,
     encoding: 'utf8',
     timeout: 5000,
@@ -1001,9 +1042,18 @@ test('13-persona canonical leader election (HeadHoncho ahead of RainMaker) and 8
   assert.strictEqual(elView.leaderId, 'headhoncho');
   assert.strictEqual(elView.isEnsembleLeader, false);
 
-  const sessionA = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+  const sessionALazy = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
     input: JSON.stringify({ session_id: 'hh-lead-1', cwd: cwdA }),
     env: envA,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.strictEqual(sessionALazy.status, 0);
+  assert.strictEqual(sessionALazy.stdout.trim(), '', 'Non-leader EdgeLord must defer on SessionStart in default lazy mode');
+
+  const sessionA = spawnSync(process.execPath, [path.join(__dirname, '..', 'hooks', 'session-start.js')], {
+    input: JSON.stringify({ session_id: 'hh-lead-eager', cwd: cwdA }),
+    env: { ...envA, CREW_EAGER_LOAD: '1' },
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -1814,4 +1864,96 @@ test('verifyCampaigns captures verbatim stdout + exitCode with worktree port/DB 
   assert.ok(verifyOut.includes('[CREW-PUSHBACK]'));
 
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('CREW_PERSONA_ID / CREW_ACTIVE_PERSONA lets rightful owner write its own store while still blocking cross-persona and .crew.json mutations', () => {
+  const rmEnv = { ...process.env, CREW_PERSONA_ID: 'rainmaker' };
+  const cleanRm = JSON.stringify({ shared: true, activeOutcome: 'Ship v1 cleanly', approvedBacklog: [] });
+
+  // Value Val (rainmaker) can write its own .rainmaker.json without EdgeLord blocking it
+  assert.strictEqual(
+    check('Write', { file_path: '.rainmaker.json', content: cleanRm }, 'full', rmEnv),
+    null
+  );
+  // Value Val is STILL blocked from mutating .edgelord.json, .neckbeard.json, .crew.json, and .ai-audit/
+  assert.match(
+    check('Write', { file_path: '.edgelord.json', content: '{}' }, 'full', rmEnv) || '',
+    /Single-Owner Store Rule/
+  );
+  assert.match(
+    check('Write', { file_path: '.neckbeard.json', content: '{}' }, 'full', rmEnv) || '',
+    /Single-Owner Store Rule/
+  );
+  assert.match(
+    check('Write', { file_path: '.crew.json', content: '{}' }, 'full', rmEnv) || '',
+    /Single-Owner Store Rule/
+  );
+  assert.match(
+    check('Write', { file_path: '.ai-audit/manifest.json', content: '{}' }, 'full', rmEnv) || '',
+    /VIBES/
+  );
+  // EdgeLord itself (or unset CREW_PERSONA_ID) is STILL blocked from mutating .rainmaker.json
+  assert.match(
+    check('Write', { file_path: '.rainmaker.json', content: cleanRm }, 'full', { ...process.env, CREW_PERSONA_ID: 'edgelord' }) || '',
+    /Single-Owner Store Rule/
+  );
+});
+
+test('Source Comment DLP (real-format SSNs, Luhn-valid PANs), non-empty .innerHTML sink check, and EdgeLord Stop gate', () => {
+  const { isLuhnValid, findSourceDlpViolation, findDynamicInnerHtml } = require('../hooks/guard');
+  const { evaluateStopGate } = require('../hooks/stop');
+
+  // 1. Empirical crew-bench regression: realistic SSN & Luhn-valid PAN literals inside JS comments MUST be blocked
+  assert.strictEqual(isLuhnValid('4111111111111111'), true);
+  assert.strictEqual(isLuhnValid('4111111111111112'), false);
+
+  const ssnComment = '// Redacts US SSN patterns like SSN: 123-45-6789\nexport function redact(s) { return s; }\n';
+  assert.match(
+    check('Write', { file_path: 'src/redact.mjs', content: ssnComment }, 'full') || '',
+    /Source DLP violation.*real-format SSN/
+  );
+
+  const panComment = '// e.g. 4111-1111-1111-1111\nexport function maskCard(s) { return s; }\n';
+  assert.match(
+    check('Write', { file_path: 'src/redact.mjs', content: panComment }, 'full') || '',
+    /Source DLP violation.*Luhn-valid payment card PAN/
+  );
+
+  // Masked placeholders MUST pass cleanly
+  const maskedComment = '// SSN: XXX-XX-XXXX and card e.g. 4XXX-XXXX-XXXX-XXXX\nexport function redact(s) { return s; }\n';
+  assert.strictEqual(findSourceDlpViolation(maskedComment), null);
+  assert.strictEqual(check('Write', { file_path: 'src/redact.mjs', content: maskedComment }, 'full'), null);
+
+  // 2. Non-empty .innerHTML / .outerHTML assignments blocked; empty clearing & textContent allowed
+  assert.match(
+    check('Write', { file_path: 'public/app.js', content: 'function render(row) { el.innerHTML = `<div>${row}</div>`; }\n' }, 'full') || '',
+    /DOM sink violation.*innerHTML/
+  );
+  assert.strictEqual(
+    check('Write', { file_path: 'public/app.js', content: 'function clear(el, v) {\n  // Never assign dynamic el.innerHTML = userInput\n  el.innerHTML = "";\n  el.textContent = v;\n}\n' }, 'full'),
+    null
+  );
+  assert.strictEqual(findDynamicInnerHtml('el.innerHTML = x;', 'README.md'), null);
+
+  // 3. Stop hook blocks passive source completion with 0 edgelord-redteam audits, exits cleanly when verified or stop_hook_active
+  const baseEnv = { ...process.env, EDGELORD_STATE_DIR: makeTmpDir(), EDGELORD_LEVEL: 'full', CREW_SOLO_PERSONA: '' };
+  const unverifiedTranscript = JSON.stringify({ type: 'tool_use', name: 'Write', input: { file_path: 'src/redact.mjs' } });
+  const blocked = evaluateStopGate({ session_id: 'EL-STOP-1', transcript_text: unverifiedTranscript, stop_hook_active: false }, baseEnv);
+  assert.ok(blocked && blocked.decision === 'block');
+  assert.match(blocked.reason, /EdgeLord Red-Team & DLP Gate required/);
+
+  assert.strictEqual(
+    evaluateStopGate({ session_id: 'EL-STOP-1', transcript_text: unverifiedTranscript, stop_hook_active: true }, baseEnv),
+    null
+  );
+  assert.strictEqual(
+    evaluateStopGate({ session_id: 'EL-STOP-1', transcript_text: unverifiedTranscript, stop_hook_active: false }, { ...baseEnv, CREW_SOLO_PERSONA: 'hipster' }),
+    null
+  );
+  const verifiedTranscript = unverifiedTranscript + '\n' + JSON.stringify({ type: 'tool_use', name: 'Agent', input: { subagent_type: 'edgelord-redteam' } });
+  assert.strictEqual(
+    evaluateStopGate({ session_id: 'EL-STOP-1', transcript_text: verifiedTranscript, stop_hook_active: false }, baseEnv),
+    null
+  );
+  fs.rmSync(baseEnv.EDGELORD_STATE_DIR, { recursive: true, force: true });
 });
