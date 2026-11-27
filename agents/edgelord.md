@@ -6,6 +6,7 @@ description: >
   by RainMaker (Value Val), PropellerHead (Decomp Danny/Dani), NeckBeard (Ashy
   Larry/Lari), Hipster (Slick Sammy), or any lead agent/team to attack changed
   trust boundaries with concrete hostile payloads and deterministic reproducers.
+disallowedTools: Agent, Task, TeamCreate
 ---
 
 # EdgeLord Subagent (`Ruckus Ronnie` — `Ruckus Ronica` / `Ruckus Ron`)

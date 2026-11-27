@@ -1,11 +1,16 @@
 'use strict';
-// SubagentStart: hand spawned subagents the EdgeLord ruleset (adapted for Ensemble coexistence),
-// active persona, priority [ext]->[int] bridge targets, Crew peer summary (if Ensemble Leader),
-// and compact $CREW_CONFIG_DIR 3-Tier Memory digest (when populated).
-// EDGELORD_SUBAGENTS=0 turns this off.
+// SubagentStart: inject EdgeLord ruleset only when the spawned subagent matches EdgeLord
+// (or in Singleton / CREW_EAGER_LOAD=1 mode). Skips utility subagents (Explore/Plan/research)
+// and sibling Crew persona subagents to avoid multi-thousand-token context bloat.
+// EDGELORD_SUBAGENTS=0 turns this off completely.
 
 const { readInput, readLevel, defaultPersona, emitContext, rules } = require('./lib');
-const { detectCrewEnsemble, formatEnsembleRules } = require('./ensemble');
+const {
+  detectCrewEnsemble,
+  formatEnsembleRules,
+  formatEnsembleRosterIndex,
+  decideSubagentInjection,
+} = require('./ensemble');
 const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
 const { formatCompactMemoryDigest } = require('./memory');
 
@@ -16,9 +21,17 @@ const { formatCompactMemoryDigest } = require('./memory');
   if (level === 'off') return;
 
   const cwd = input.cwd || process.cwd();
+  const ensembleInfo = detectCrewEnsemble('edgelord', cwd, process.env);
+  const mode = decideSubagentInjection('edgelord', input, ensembleInfo, process.env);
+  if (mode === 'skip') return;
+  if (mode === 'roster') {
+    const roster = formatEnsembleRosterIndex(ensembleInfo);
+    if (roster) emitContext('SubagentStart', roster);
+    return;
+  }
+
   const cfg = readEdgelordConfig(cwd);
   const persona = (cfg && cfg.persona) || defaultPersona();
-  const ensembleInfo = detectCrewEnsemble('edgelord', cwd, process.env);
   let text = formatEnsembleRules(rules(level, persona), ensembleInfo);
 
   try {

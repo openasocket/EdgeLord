@@ -1,6 +1,6 @@
 {
   "name": "edgelord",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
   "license": "MIT",
