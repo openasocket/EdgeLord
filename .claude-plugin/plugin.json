@@ -1,10 +1,20 @@
 {
   "name": "edgelord",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
   "author": {
     "name": "edgelord contributors"
   },
-  "keywords": ["red-team", "fuzzing", "chaos-engineering", "security", "prompt-injection", "idor", "vibes"],
-  "hooks": ["./hooks/claude-hooks.json"]
+  "keywords": [
+    "red-team",
+    "fuzzing",
+    "chaos-engineering",
+    "security",
+    "prompt-injection",
+    "idor",
+    "vibes"
+  ],
+  "hooks": [
+    "./hooks/claude-hooks.json"
+  ]
 }

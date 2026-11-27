@@ -9,6 +9,7 @@ description: >
   Anti-Memory-Poisoning Gate integrity. Use for "/edgelord-memory", "inspect
   memory", "pin preference", "forget memory", or "reset memory".
 argument-hint: "[inspect [bucket]|pin <bucket> <id>|unpin <bucket> <id>|edit <bucket> <id> <text>|forget <bucket> <id>|reset [bucket] [--keep-pinned]]"
+disable-model-invocation: true
 ---
 
 # EdgeLord Unified 3-Tier Memory Inspector (`/edgelord-memory`)

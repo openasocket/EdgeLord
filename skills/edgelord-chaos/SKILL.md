@@ -6,6 +6,7 @@ description: >
   partial-write crash recovery, and 2x-10x load-envelope spike stress tests. Use
   for "/edgelord-chaos", "race test this", "stress test load", or "test retries".
 argument-hint: "[target-file-or-load-multiplier]"
+disable-model-invocation: true
 ---
 
 # EdgeLord Chaos (`/edgelord-chaos` — Concurrency, Race & Load-Spike Chaos)

@@ -1,11 +1,12 @@
 'use strict';
+const _act = require('./activation');
 // SessionStart: load EdgeLord ruleset for this session's level and active persona (ron|ronica).
 // In Multi-Peer Ensemble mode (default lazy loading; CREW_EAGER_LOAD=1 for upfront):
 //   - Only the elected Ensemble Leader emits a compact Crew Roster Index (~250 tokens).
 //   - Non-leader peers defer (0 bytes) and hydrate on demand via UserPromptSubmit when relevant.
 // In Singleton mode (or CREW_SOLO_PERSONA=edgelord), loads immediately.
 
-const { readInput, readLevel, writeLevel, defaultPersona, stateDir, emitContext, rules } = require('./lib');
+const { readInput, readLevel, writeLevel, defaultPersona, stateDir, emitContext, rules, defaultLevel } = require('./lib');
 const {
   detectCrewEnsemble,
   formatEnsembleRules,
@@ -41,22 +42,25 @@ function buildFullEdgelordContext(input = {}, env = process.env, ensembleInfoOve
   return text;
 }
 
-module.exports = { buildFullEdgelordContext };
+module.exports = { buildFullEdgelordContext, buildFullContext: buildFullEdgelordContext };
 
 if (require.main === module) {
   (async () => {
     const input = await readInput();
-    const level = readLevel(input.session_id);
-    try { writeLevel(input.session_id, level); } catch { /* state is best-effort */ }
-    if (level === 'off') return;
-
+    const sessionId = input.session_id || input.sessionId || '';
     const cwd = input.cwd || process.cwd();
+    const act = _act.resolveActivation('edgelord', sessionId, process.env, {
+      personaStateDir: typeof stateDir === 'function' ? stateDir() : null,
+      defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
+    });
+    if (!act.active) return;
+    const level = act.level;
+    try { writeLevel(sessionId, level); } catch { /* best-effort */ }
     try { syncTelemetryWorkspace(cwd); } catch { /* best-effort */ }
-
     const ensembleInfo = detectCrewEnsemble('edgelord', cwd, process.env);
-    if (shouldDeferSessionStart(ensembleInfo, process.env)) {
-      if (ensembleInfo.isEnsembleLeader) {
-        let roster = formatEnsembleRosterIndex(ensembleInfo);
+    if (act.mode === 'crew') {
+      if (ensembleInfo.isEnsembleLeader || (ensembleInfo.installedPeers && ensembleInfo.installedPeers.length <= 1)) {
+        let roster = _act.formatCrewRosterBanner(ensembleInfo, level);
         try {
           const ctx = formatEdgelordContext(cwd, process.env, { includeCrew: true });
           const peersLine = ctx && ctx.split('\n').find((l) => l.includes('Crew Peers [active]'));
@@ -66,9 +70,16 @@ if (require.main === module) {
       }
       return;
     }
-
+    if (shouldDeferSessionStart(ensembleInfo, process.env) && act.mode !== 'orchestrated' && act.mode !== 'persona' && act.mode !== 'env') {
+      if (ensembleInfo.isEnsembleLeader) {
+        const roster = formatEnsembleRosterIndex(ensembleInfo);
+        if (roster) emitContext('SessionStart', roster);
+      }
+      return;
+    }
     const text = buildFullEdgelordContext(input, process.env, ensembleInfo, level);
-    markPersonaHydrated('edgelord', input.session_id, stateDir());
+    _act.markHydrated('edgelord', sessionId, typeof stateDir === 'function' ? stateDir() : null);
+    markPersonaHydrated('edgelord', sessionId, stateDir());
     if (text) emitContext('SessionStart', text);
   })().finally(() => setTimeout(() => process.exit(0), 0));
 }

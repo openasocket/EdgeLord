@@ -8,6 +8,7 @@ description: >
   "edgelord", "ruckus", "ronnie", "break this", "red-team this", "fuzz this", or
   "chaos test". Levels: lite, full (default), paranoid, off.
 argument-hint: "[lite|full|paranoid|off|persona ronica|ron|target <boundary>|memory|crew]"
+disable-model-invocation: true
 ---
 
 # EdgeLord (`Ruckus Ronnie` — Ruckus Ronica / Ruckus Ron)
