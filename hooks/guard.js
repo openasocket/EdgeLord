@@ -1,4 +1,5 @@
 'use strict';
+const _act = require('./activation');
 // PreToolUse guard for EdgeLord (Ruckus Ron / Ronica).
 //   full:     blocks hard-coded secrets, ALL writes/mutations under .ai-audit/**, dynamic sibling Crew &
 //             DomainCraft stores (from $CREW_CONFIG_DIR/registry/personas/*.json + 13-persona fallback) and
@@ -10,7 +11,9 @@
 //   lite/off: does nothing.
 
 const path = require('path');
-const { readInput, readLevel, resolveCrewConfigDir, recordGuardBlock, emitDeny } = require('./lib');
+const { readInput, readLevel, resolveCrewConfigDir, recordGuardBlock, emitDeny,   stateDir,
+  defaultLevel,
+} = require('./lib');
 const { CREW_PIPELINE_ORDER, CREW_STORE_FILES, getDynamicStoreFiles } = require('./ensemble');
 const {
   stripInvisibleChars,
@@ -556,7 +559,14 @@ if (require.main === module) {
   (async () => {
     if (process.env.EDGELORD_GUARD === '0') return;
     const input = await readInput();
-    const reason = check(input.tool_name, input.tool_input, readLevel(input.session_id), process.env);
+    const _sid = input.session_id || input.sessionId || '';
+    const _sDir = typeof stateDir === 'function' ? stateDir(process.env) : null;
+    const _actRes = _act.resolveActivation('edgelord', _sid, process.env, {
+      personaStateDir: _sDir,
+      defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
+    });
+    if (!_actRes.active) return;
+    const reason = check(input.tool_name, input.tool_input, _actRes.level, process.env);
     if (reason) {
       const kind = reason.includes('VIBES')
         ? 'vibes-tamper'

@@ -845,6 +845,7 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
       EDGELORD_STATE_DIR: stateDir,
     };
     delete env.CREW_SOLO_PERSONA;
+    env.CREW_ENABLED = '1';
     delete env.CLAUDE_CONFIG_DIR;
     delete env.CODEX_HOME;
     delete env.COPILOT_HOME;
@@ -852,7 +853,7 @@ test('Option A Smart Singleton vs. Multi-Peer Ensemble coexistence in SessionSta
   };
 
   // 1. Pure Singleton: no sibling Crew plugins or stores -> emits exact solo rules & footer unchanged
-  const soloEnv = cleanBaseEnv(soloHome, path.join(tmp, 'state-solo'));
+  const soloEnv = { ...cleanBaseEnv(soloHome, path.join(tmp, 'state-solo')), CREW_ACTIVE_PERSONA: 'edgelord', CREW_ENABLED: '' };
   const soloInfo = detectCrewEnsemble('edgelord', soloCwd, soloEnv);
   assert.strictEqual(soloInfo.isEnsemble, false);
   assert.strictEqual(soloInfo.isEnsembleLeader, true);
@@ -1010,6 +1011,7 @@ test('13-persona canonical leader election (HeadHoncho ahead of RainMaker) and 8
       EDGELORD_STATE_DIR: path.join(tmp, stateName),
     };
     delete env.CREW_SOLO_PERSONA;
+    env.CREW_ENABLED = '1';
     delete env.CLAUDE_CONFIG_DIR;
     delete env.CODEX_HOME;
     delete env.COPILOT_HOME;
@@ -1936,7 +1938,7 @@ test('Source Comment DLP (real-format SSNs, Luhn-valid PANs), non-empty .innerHT
   assert.strictEqual(findDynamicInnerHtml('el.innerHTML = x;', 'README.md'), null);
 
   // 3. Stop hook blocks passive source completion with 0 edgelord-redteam audits, exits cleanly when verified or stop_hook_active
-  const baseEnv = { ...process.env, EDGELORD_STATE_DIR: makeTmpDir(), EDGELORD_LEVEL: 'full', CREW_SOLO_PERSONA: '' };
+  const baseEnv = { ...process.env, EDGELORD_STATE_DIR: makeTmpDir(), EDGELORD_LEVEL: 'full', CREW_SOLO_PERSONA: '', CREW_ENABLED: '1' };
   const unverifiedTranscript = JSON.stringify({ type: 'tool_use', name: 'Write', input: { file_path: 'src/redact.mjs' } });
   const blocked = evaluateStopGate({ session_id: 'EL-STOP-1', transcript_text: unverifiedTranscript, stop_hook_active: false }, baseEnv);
   assert.ok(blocked && blocked.decision === 'block');

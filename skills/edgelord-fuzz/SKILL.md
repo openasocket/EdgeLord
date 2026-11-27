@@ -7,6 +7,7 @@ description: >
   "/edgelord-fuzz", "fuzz this parser", "test path traversal", or "break this
   sanitizer".
 argument-hint: "[target-file-or-boundary]"
+disable-model-invocation: true
 ---
 
 # EdgeLord Fuzz (`/edgelord-fuzz` — Hostile Input & Serializer Abuse)

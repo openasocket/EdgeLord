@@ -6,6 +6,7 @@ description: >
   bypass, and indirect prompt/tool injection red-teaming. Use for
   "/edgelord-redteam", "red-team this", "test IDOR", or "test prompt injection".
 argument-hint: "[target-bridge-or-module]"
+disable-model-invocation: true
 ---
 
 # EdgeLord Red-Team (`/edgelord-redteam` — Auth-Bypass, Bridge-Escape & Prompt Injection)
