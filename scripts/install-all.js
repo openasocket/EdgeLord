@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 'use strict';
+
+const { migrateCodexConfig } = require('./codex-config');
 // Cross-platform (Windows, macOS, Linux) auto-discovery installer & updater for EdgeLord.
 // Finds all installed local AI coding agent harnesses compatible with EdgeLord (Claude Code,
 // Codex, GitHub Copilot CLI, Grok CLI, Antigravity CLI, Gemini CLI, Pi, Oh My Pi, OpenCode,
@@ -15,6 +17,11 @@ const {
   resolveCrewConfigDir,
   validatePersonaDescriptor,
 } = require('../hooks/ensemble');
+const {
+  normalizeToolingMode,
+  resolveInstallerToolingOptions,
+  persistStandaloneToolingConfig,
+} = require('../hooks/tooling');
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO_SLUG = 'openasocket/EdgeLord';
@@ -424,7 +431,8 @@ function syncClaudeCode(binPath, home, version, commitSha, opts) {
 }
 
 function syncCodex(binPath, home, version, opts) {
-  const codexRoot = path.join(home, '.codex');
+  migrateCodexConfig({ home, env: opts.env, binary: binPath, dryRun: opts.dryRun });
+  const codexRoot = opts.env.CODEX_HOME || path.join(home, '.codex');
   const hasDir = fs.existsSync(codexRoot);
   if (!binPath && !hasDir) return { harness: 'OpenAI Codex', detected: false, action: 'skipped (not installed)' };
   if (opts.dryRun) {
@@ -612,17 +620,94 @@ function syncPiAndOpenCode(bins, home, version, opts) {
   return results;
 }
 
+function parseCliArgs(argv = []) {
+  const opts = {
+    dryRun: false,
+    json: false,
+    autoPull: true,
+    help: false,
+    sloptimizeMode: undefined,
+    graphNavigationMode: undefined,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--dry-run') {
+      opts.dryRun = true;
+    } else if (arg === '--json') {
+      opts.json = true;
+    } else if (arg === '--no-pull') {
+      opts.autoPull = false;
+    } else if (arg === '--sloptimize') {
+      opts.sloptimizeMode = 'enabled';
+    } else if (arg === '--no-sloptimize') {
+      opts.sloptimizeMode = 'disabled';
+    } else if (arg.startsWith('--sloptimize=')) {
+      opts.sloptimizeMode = normalizeToolingMode(arg.slice('--sloptimize='.length), '--sloptimize', {
+        allowEmpty: false,
+      });
+    } else if (arg === '--graph-nav') {
+      opts.graphNavigationMode = 'enabled';
+    } else if (arg === '--no-graph-nav') {
+      opts.graphNavigationMode = 'disabled';
+    } else if (arg.startsWith('--graph-nav=')) {
+      opts.graphNavigationMode = normalizeToolingMode(arg.slice('--graph-nav='.length), '--graph-nav', {
+        allowEmpty: false,
+      });
+    } else if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    } else {
+      throw new Error(`Unknown installer option: ${String(arg).slice(0, 80)}`);
+    }
+  }
+  return opts;
+}
+
+function formatHelpText() {
+  return [
+    'Usage: node scripts/install-all.js [options]',
+    '',
+    'Options:',
+    '  --dry-run                                 Preview actions without modifying files',
+    '  --json                                    Emit machine-readable JSON sync report',
+    '  --no-pull                                 Skip git pull --ff-only before syncing',
+    '  --sloptimize[=auto|enabled|disabled]      Configure SlopTimize (st) policy (default: CREW_SLOPTIMIZE_MODE or auto)',
+    '  --no-sloptimize                           Disable SlopTimize (st) token-savings prefixing',
+    '  --graph-nav[=auto|enabled|disabled]       Configure RustyGraphify graph navigation policy (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
+    '  --no-graph-nav                            Disable graph navigation lazy-loading',
+    '  -h, --help                                Show this help message',
+  ].join('\n');
+}
+
 function syncAllHarnesses(options = {}) {
   const env = options.env || process.env;
   const dryRun = Boolean(options.dryRun);
   const autoPull = options.autoPull !== false && !dryRun;
   const home = getHomeDir(env);
 
-  const gitBin = findBinaryOnPath('git', env);
+  const tooling = resolveInstallerToolingOptions({ ...options, env });
+  const toolingConfig = persistStandaloneToolingConfig(tooling, { env, dryRun });
+
+  const effectiveEnv = {
+    ...env,
+    CREW_SLOPTIMIZE_MODE: tooling.sloptimize,
+    CREW_GRAPH_NAVIGATION_MODE: tooling.graphNavigation,
+  };
+  if (tooling.sloptimizePromptPath) {
+    effectiveEnv.CREW_SLOPTIMIZE_PROMPT = tooling.sloptimizePromptPath;
+  }
+  if (tooling.graphNavigationPromptPath) {
+    effectiveEnv.CREW_GRAPH_NAVIGATION_PROMPT = tooling.graphNavigationPromptPath;
+  }
+  if (tooling.sloptimize === 'disabled') {
+    effectiveEnv.ST_DISABLED = '1';
+  }
+
+  const gitBin = findBinaryOnPath('git', effectiveEnv);
   if (autoPull && gitBin && fs.existsSync(path.join(ROOT, '.git'))) {
-    const statusRes = runCliSafe(gitBin, ['status', '--porcelain'], env, 5000);
+    const statusRes = runCliSafe(gitBin, ['status', '--porcelain'], effectiveEnv, 5000);
     if (statusRes.ok && statusRes.stdout === '') {
-      runCliSafe(gitBin, ['pull', '--ff-only', 'origin', 'main', '--tags'], env, 15000);
+      runCliSafe(gitBin, ['pull', '--ff-only', 'origin', 'main', '--tags'], effectiveEnv, 15000);
     }
   }
 
@@ -630,19 +715,19 @@ function syncAllHarnesses(options = {}) {
   const commitSha = getLatestCommitSha();
 
   const bins = {
-    claude: findBinaryOnPath('claude', env),
-    codex: findBinaryOnPath('codex', env),
-    copilot: findBinaryOnPath('copilot', env),
-    grok: findBinaryOnPath('grok', env),
-    agy: findBinaryOnPath('agy', env),
-    gemini: findBinaryOnPath('gemini', env),
-    pi: findBinaryOnPath('pi', env),
-    omp: findBinaryOnPath('omp', env),
-    opencode: findBinaryOnPath('opencode', env),
-    kilo: findBinaryOnPath('kilo', env),
+    claude: findBinaryOnPath('claude', effectiveEnv),
+    codex: findBinaryOnPath('codex', effectiveEnv),
+    copilot: findBinaryOnPath('copilot', effectiveEnv),
+    grok: findBinaryOnPath('grok', effectiveEnv),
+    agy: findBinaryOnPath('agy', effectiveEnv),
+    gemini: findBinaryOnPath('gemini', effectiveEnv),
+    pi: findBinaryOnPath('pi', effectiveEnv),
+    omp: findBinaryOnPath('omp', effectiveEnv),
+    opencode: findBinaryOnPath('opencode', effectiveEnv),
+    kilo: findBinaryOnPath('kilo', effectiveEnv),
   };
 
-  const opts = { env, dryRun };
+  const opts = { env: effectiveEnv, dryRun };
   const presenceRegistry = registerPersonaPresence(opts);
   const results = [
     syncClaudeCode(bins.claude, home, version, commitSha, opts),
@@ -652,7 +737,7 @@ function syncAllHarnesses(options = {}) {
     syncGeminiCli(bins.gemini, home, version, opts),
     syncCopilotCli(bins.copilot, version, opts),
     ...syncPiAndOpenCode(bins, home, version, opts),
-    syncCursorHarness({ rootDir: ROOT, pluginId: 'edgelord', version, env, home, dryRun, syncItems: SYNC_ITEMS }),
+    syncCursorHarness({ rootDir: ROOT, pluginId: 'edgelord', version, env: effectiveEnv, home, dryRun, syncItems: SYNC_ITEMS }),
     presenceRegistry,
   ];
 
@@ -660,6 +745,8 @@ function syncAllHarnesses(options = {}) {
     version,
     platform: `${process.platform} (${os.arch()})`,
     dryRun,
+    tooling,
+    toolingConfig,
     presenceRegistry,
     results,
   };
@@ -679,6 +766,12 @@ function formatSyncReport(report) {
   const harnessResults = report.results.filter((r) => r.harness !== 'Crew Presence Registry');
   const updatedCount = harnessResults.filter((r) => r.detected).length;
   lines.push(`  Harnesses updated : ${updatedCount} / ${harnessResults.length} compatible agent harnesses detected`);
+  if (report.tooling) {
+    lines.push(`  Tooling policy    : sloptimize=${report.tooling.sloptimize} · graph-nav=${report.tooling.graphNavigation}`);
+  }
+  if (report.toolingConfig) {
+    lines.push(`  Tooling config    : ${report.toolingConfig.configFile}${report.dryRun ? ' (dry-run, not written)' : ''}`);
+  }
   if (report.presenceRegistry) {
     lines.push(`  Presence registry : ${report.presenceRegistry.targetFile}${report.dryRun ? ' (dry-run, not written)' : ''}`);
   }
@@ -686,13 +779,31 @@ function formatSyncReport(report) {
 }
 
 if (require.main === module) {
-  const args = process.argv.slice(2);
-  const dryRun = args.includes('--dry-run');
-  const asJson = args.includes('--json');
-  const noPull = args.includes('--no-pull');
+  let cliOpts;
+  try {
+    cliOpts = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+  if (cliOpts.help) {
+    process.stdout.write(formatHelpText() + '\n');
+    process.exit(0);
+  }
 
-  const report = syncAllHarnesses({ dryRun, autoPull: !noPull });
-  if (asJson) {
+  let report;
+  try {
+    report = syncAllHarnesses({
+      dryRun: cliOpts.dryRun,
+      autoPull: cliOpts.autoPull,
+      sloptimizeMode: cliOpts.sloptimizeMode,
+      graphNavigationMode: cliOpts.graphNavigationMode,
+    });
+  } catch (err) {
+    process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+  if (cliOpts.json) {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
   } else {
     process.stdout.write(formatSyncReport(report) + '\n');
@@ -706,6 +817,11 @@ module.exports = {
   mergeGrokEnabledPluginsToml,
   readAndValidatePersonaManifest,
   registerPersonaPresence,
+  parseCliArgs,
+  formatHelpText,
+  normalizeToolingMode,
+  resolveInstallerToolingOptions,
+  persistStandaloneToolingConfig,
   syncAllHarnesses,
   formatSyncReport,
 };

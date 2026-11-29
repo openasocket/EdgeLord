@@ -98,7 +98,7 @@ const {
 } = require('../scripts/install-all');
 
 function makeTmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'edgelord-test-'));
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edgelord-test-')));
 }
 
 test('persona and level normalization', () => {
