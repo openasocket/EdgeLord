@@ -7,7 +7,7 @@
   "squad": "build",
   "pipelinePriority": 60,
   "storeFile": ".edgelord.json",
-  "wireEnvelope": "[EDGELORD-BREACH]",
+  "wireEnvelope": "[EDGELORD-REPORT]",
   "alterEgos": [
     {
       "id": "ron",

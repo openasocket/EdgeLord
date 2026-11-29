@@ -277,7 +277,7 @@ test('crew-persona.json matches locked §4.5 self-describing schema and actual s
   assert.strictEqual(manifest.squad, 'build');
   assert.strictEqual(manifest.pipelinePriority, 60);
   assert.strictEqual(manifest.storeFile, '.edgelord.json');
-  assert.strictEqual(manifest.wireEnvelope, '[EDGELORD-BREACH]');
+  assert.strictEqual(manifest.wireEnvelope, '[EDGELORD-REPORT]');
   assert.deepStrictEqual(manifest.alterEgos, [
     { id: 'ron', name: 'Ruckus Ron' },
     { id: 'ronica', name: 'Ruckus Ronica' },
