@@ -16,6 +16,7 @@ const {
 } = require('./ensemble');
 const { readEdgelordConfig, formatEdgelordContext } = require('./campaign');
 const { formatCompactMemoryDigest } = require('./memory');
+const { formatToolingContext } = require('./tooling');
 
 (async () => {
   if (process.env.EDGELORD_SUBAGENTS === '0') return;
@@ -57,6 +58,11 @@ const { formatCompactMemoryDigest } = require('./memory');
   try {
     const ctx = formatEdgelordContext(cwd, process.env, { includeCrew: ensembleInfo.isEnsembleLeader });
     if (ctx) text += '\n\n' + ctx;
+  } catch { /* best-effort */ }
+
+  try {
+    const toolingCtx = formatToolingContext(cwd, process.env);
+    if (toolingCtx) text += '\n' + toolingCtx;
   } catch { /* best-effort */ }
 
   try {

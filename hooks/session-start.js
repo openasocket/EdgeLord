@@ -16,6 +16,7 @@ const {
 } = require('./ensemble');
 const { readEdgelordConfig, syncTelemetryWorkspace, formatEdgelordContext } = require('./campaign');
 const { formatCompactMemoryDigest } = require('./memory');
+const { formatToolingContext } = require('./tooling');
 
 function buildFullEdgelordContext(input = {}, env = process.env, ensembleInfoOverride = null, levelOverride = null) {
   const safeInput = input || {};
@@ -32,6 +33,11 @@ function buildFullEdgelordContext(input = {}, env = process.env, ensembleInfoOve
   try {
     const ctx = formatEdgelordContext(cwd, safeEnv, { includeCrew: ensembleInfo.isEnsembleLeader });
     if (ctx) text += '\n\n' + ctx;
+  } catch { /* best-effort */ }
+
+  try {
+    const toolingCtx = formatToolingContext(cwd, safeEnv);
+    if (toolingCtx) text += '\n' + toolingCtx;
   } catch { /* best-effort */ }
 
   try {

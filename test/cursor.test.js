@@ -32,6 +32,7 @@ test('Cursor plugin manifests, .mdc rule, and cursor-hooks.json match package.js
   assert.strictEqual(cursorPlugin.agents, './agents');
 
   assert.strictEqual(cursorMp.name, 'edgelord');
+  assert.strictEqual(cursorMp.metadata.version, pkg.version);
   assert.strictEqual(cursorMp.plugins[0].name, 'edgelord');
   assert.strictEqual(cursorMp.plugins[0].source, './');
 
