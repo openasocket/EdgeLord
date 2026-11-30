@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/red--team-Cross--Tenant%20IDOR%20%26%20Prompt--Injection%20Breakers-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="Cross-Tenant IDOR & Prompt-Injection Breakers">
   <img src="https://img.shields.io/badge/proof-Broken--or--Bulletproof%20%C2%B7%200%20Happy--Path%20Mocks-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="Broken-or-Bulletproof · 0 Happy-Path Mocks">
   <a href="https://www.itsavibe.ai"><img src="https://img.shields.io/badge/provenance-VIBES%20Audit%20%26%20Local%20Telemetry-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt="VIBES Audit & Local Telemetry"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.5%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.5 AGPL-3.0-only"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.6%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.6 AGPL-3.0-only"></a>
 </p>
 
 <p align="center">
