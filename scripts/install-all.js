@@ -22,6 +22,12 @@ const {
   resolveInstallerToolingOptions,
   persistStandaloneToolingConfig,
 } = require('../hooks/tooling');
+const {
+  normalizeAntigravityMode,
+  resolveAntigravityMode,
+  applyAntigravityPluginMode,
+  syncAntigravityGlobalRule,
+} = require('./antigravity-mode');
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO_SLUG = 'openasocket/EdgeLord';
@@ -545,21 +551,46 @@ function syncGrok(binPath, home, version, commitSha, opts) {
   return { harness: 'Grok CLI', detected: true, binary: binPath || grokRoot, action: actions.join(' · ') || `updated to v${version}` };
 }
 
-function syncAntigravity(binPath, home, version, opts) {
+function syncAntigravity(binPath, home, version, opts = {}) {
   const agyPluginDir = path.join(home, '.gemini', 'config', 'plugins', 'edgelord');
-  const hasDir = fs.existsSync(path.join(home, '.gemini', 'config', 'plugins'));
+  const pluginsRoot = path.join(home, '.gemini', 'config', 'plugins');
+  const hasDir = fs.existsSync(pluginsRoot);
+  const antigravityMode = resolveAntigravityMode(opts, opts.env);
   if (!binPath && !hasDir) return { harness: 'Antigravity CLI', detected: false, action: 'skipped (not installed)' };
   if (opts.dryRun) {
-    return { harness: 'Antigravity CLI', detected: true, binary: binPath || agyPluginDir, action: `would update to v${version}` };
+    return {
+      harness: 'Antigravity CLI',
+      detected: true,
+      binary: binPath || agyPluginDir,
+      action: `would update to v${version} (mode=${antigravityMode})`,
+    };
   }
 
   if (binPath) {
     runCliSafe(binPath, ['plugin', 'install', REPO_URL], opts.env);
   }
   if (hasDir || fs.existsSync(agyPluginDir)) {
+    assertNotSymlinkIfExists(agyPluginDir, 'Antigravity plugin dir');
     copyTreeFiltered(ROOT, agyPluginDir);
   }
-  return { harness: 'Antigravity CLI', detected: true, binary: binPath || agyPluginDir, action: `synced ~/.gemini/config/plugins/edgelord -> v${version}` };
+  let pluginSynced = false;
+  try {
+    pluginSynced = fs.lstatSync(agyPluginDir).isSymbolicLink() || fs.existsSync(agyPluginDir);
+  } catch {
+    pluginSynced = false;
+  }
+  if (pluginSynced) {
+    applyAntigravityPluginMode(agyPluginDir, antigravityMode);
+    syncAntigravityGlobalRule(home, antigravityMode);
+  }
+  return {
+    harness: 'Antigravity CLI',
+    detected: true,
+    binary: binPath || agyPluginDir,
+    action: pluginSynced
+      ? `synced ~/.gemini/config/plugins/edgelord -> v${version} (mode=${antigravityMode})`
+      : `CLI updated -> v${version} (mode=${antigravityMode})`,
+  };
 }
 
 function syncGeminiCli(binPath, home, version, opts) {
@@ -628,6 +659,7 @@ function parseCliArgs(argv = []) {
     help: false,
     sloptimizeMode: undefined,
     graphNavigationMode: undefined,
+    antigravityMode: undefined,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -654,6 +686,21 @@ function parseCliArgs(argv = []) {
       opts.graphNavigationMode = normalizeToolingMode(arg.slice('--graph-nav='.length), '--graph-nav', {
         allowEmpty: false,
       });
+    } else if (arg === '--antigravity-skills') {
+      opts.antigravityMode = 'skills';
+    } else if (arg === '--antigravity-agents') {
+      opts.antigravityMode = 'agents';
+    } else if (arg === '--antigravity-mode') {
+      const nextVal = i + 1 < argv.length && !String(argv[i + 1]).startsWith('-') ? argv[++i] : '';
+      opts.antigravityMode = normalizeAntigravityMode(nextVal, '--antigravity-mode', {
+        requireValue: true,
+      });
+    } else if (arg.startsWith('--antigravity-mode=')) {
+      opts.antigravityMode = normalizeAntigravityMode(
+        arg.slice('--antigravity-mode='.length),
+        '--antigravity-mode',
+        { requireValue: true }
+      );
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else {
@@ -675,6 +722,9 @@ function formatHelpText() {
     '  --no-sloptimize                           Disable SlopTimize (st) token-savings prefixing',
     '  --graph-nav[=auto|enabled|disabled]       Configure RustyGraphify graph navigation policy (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
     '  --no-graph-nav                            Disable graph navigation lazy-loading',
+    '  --antigravity-mode=<skills|agents>        Configure Antigravity delegation mode (default: CREW_ANTIGRAVITY_MODE or skills)',
+    '  --antigravity-skills                      Use 1x Antigravity skills mode (disables custom agents dir)',
+    '  --antigravity-agents                      Restore native Antigravity custom agents directory (4x)',
     '  -h, --help                                Show this help message',
   ].join('\n');
 }
@@ -687,11 +737,13 @@ function syncAllHarnesses(options = {}) {
 
   const tooling = resolveInstallerToolingOptions({ ...options, env });
   const toolingConfig = persistStandaloneToolingConfig(tooling, { env, dryRun });
+  const antigravityMode = resolveAntigravityMode(options, env);
 
   const effectiveEnv = {
     ...env,
     CREW_SLOPTIMIZE_MODE: tooling.sloptimize,
     CREW_GRAPH_NAVIGATION_MODE: tooling.graphNavigation,
+    CREW_ANTIGRAVITY_MODE: antigravityMode,
   };
   if (tooling.sloptimizePromptPath) {
     effectiveEnv.CREW_SLOPTIMIZE_PROMPT = tooling.sloptimizePromptPath;
@@ -727,7 +779,7 @@ function syncAllHarnesses(options = {}) {
     kilo: findBinaryOnPath('kilo', effectiveEnv),
   };
 
-  const opts = { env: effectiveEnv, dryRun };
+  const opts = { env: effectiveEnv, dryRun, antigravityMode };
   const presenceRegistry = registerPersonaPresence(opts);
   const results = [
     syncClaudeCode(bins.claude, home, version, commitSha, opts),
@@ -747,6 +799,7 @@ function syncAllHarnesses(options = {}) {
     dryRun,
     tooling,
     toolingConfig,
+    antigravityMode,
     presenceRegistry,
     results,
   };
@@ -771,6 +824,9 @@ function formatSyncReport(report) {
   }
   if (report.toolingConfig) {
     lines.push(`  Tooling config    : ${report.toolingConfig.configFile}${report.dryRun ? ' (dry-run, not written)' : ''}`);
+  }
+  if (report.antigravityMode) {
+    lines.push(`  Antigravity mode  : ${report.antigravityMode}`);
   }
   if (report.presenceRegistry) {
     lines.push(`  Presence registry : ${report.presenceRegistry.targetFile}${report.dryRun ? ' (dry-run, not written)' : ''}`);
@@ -798,6 +854,7 @@ if (require.main === module) {
       autoPull: cliOpts.autoPull,
       sloptimizeMode: cliOpts.sloptimizeMode,
       graphNavigationMode: cliOpts.graphNavigationMode,
+      antigravityMode: cliOpts.antigravityMode,
     });
   } catch (err) {
     process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
@@ -822,6 +879,11 @@ module.exports = {
   normalizeToolingMode,
   resolveInstallerToolingOptions,
   persistStandaloneToolingConfig,
+  normalizeAntigravityMode,
+  resolveAntigravityMode,
+  applyAntigravityPluginMode,
+  syncAntigravityGlobalRule,
+  syncAntigravity,
   syncAllHarnesses,
   formatSyncReport,
 };
