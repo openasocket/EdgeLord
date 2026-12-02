@@ -28,17 +28,24 @@ test('8-harness manifest parity and hook split', () => {
   assert.strictEqual(fs.existsSync(p('hooks/hooks.json')), false);
   assert.strictEqual(fs.existsSync(p('hooks/claude-hooks.json')), true);
 
+  const pkg = readJson('package.json');
   const claudePlugin = readJson('.claude-plugin/plugin.json');
   const codexPlugin = readJson('.codex-plugin/plugin.json');
   assert.ok(Array.isArray(claudePlugin.hooks) && claudePlugin.hooks.some((h) => h.includes('hooks/claude-hooks.json')));
-  assert.ok(typeof codexPlugin.hooks === 'string' && codexPlugin.hooks.includes('hooks/claude-hooks.json'));
+  assert.strictEqual('hooks' in codexPlugin, false, '.codex-plugin/plugin.json must not declare dead hooks key');
+  assert.strictEqual(fs.existsSync(p('skills/plugin.json')), false, 'stray skills/plugin.json must be absent');
 
-  for (const manifest of ['plugin.json', 'skills/plugin.json', '.github/plugin/plugin.json']) {
+  const rootPlugin = readJson('plugin.json');
+  assert.strictEqual(rootPlugin.version, pkg.version);
+  assert.strictEqual(rootPlugin.skills, './skills');
+  assert.strictEqual(rootPlugin.agents, './agents');
+
+  for (const manifest of ['plugin.json', '.github/plugin/plugin.json']) {
     assert.strictEqual('hooks' in readJson(manifest), false, `${manifest} must not have a hooks key`);
   }
 
   const grokMarketplace = readJson('.grok-plugin/marketplace.json');
-  assert.strictEqual(grokMarketplace.plugins[0].source, './skills');
+  assert.strictEqual(grokMarketplace.plugins[0].source, './');
 
   const geminiExt = readJson('gemini-extension.json');
   assert.strictEqual(geminiExt.contextFileName, 'AGENTS.md');
@@ -68,13 +75,18 @@ test('required SPEC.md repository layout exists', () => {
     'pi-extension/package.json',
     'agents/edgelord.md',
     'agents/edgelord-redteam.md',
-    'skills/plugin.json',
     'skills/edgelord/SKILL.md',
+    'skills/edgelord/agents/openai.yaml',
     'skills/edgelord-fuzz/SKILL.md',
+    'skills/edgelord-fuzz/agents/openai.yaml',
     'skills/edgelord-chaos/SKILL.md',
+    'skills/edgelord-chaos/agents/openai.yaml',
     'skills/edgelord-redteam/SKILL.md',
+    'skills/edgelord-redteam/agents/openai.yaml',
     'skills/edgelord-gain/SKILL.md',
+    'skills/edgelord-gain/agents/openai.yaml',
     'skills/edgelord-memory/SKILL.md',
+    'skills/edgelord-memory/agents/openai.yaml',
     'hooks/claude-hooks.json',
     'hooks/lib.js',
     'hooks/ensemble.js',
@@ -155,7 +167,6 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
 test('shared pitch across all 8-harness manifests and zero local paths', () => {
   assert.strictEqual(readJson('package.json').description, PITCH);
   assert.strictEqual(readJson('plugin.json').description, PITCH);
-  assert.strictEqual(readJson('skills/plugin.json').description, PITCH);
   assert.strictEqual(readJson('gemini-extension.json').description, PITCH);
   assert.strictEqual(readJson('.claude-plugin/plugin.json').description, PITCH);
   const claudeMp = readJson('.claude-plugin/marketplace.json');

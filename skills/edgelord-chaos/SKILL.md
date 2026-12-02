@@ -1,10 +1,6 @@
 ---
 name: edgelord-chaos
-description: >
-  Branch 2 of EdgeLord (Ruckus Ronica / Ron): Concurrency races, parallel
-  double-submits, check-then-write TOCTOU exploits, non-idempotent retry storms,
-  partial-write crash recovery, and 2x-10x load-envelope spike stress tests. Use
-  for "/edgelord-chaos", "race test this", "stress test load", or "test retries".
+description: "Concurrency races, TOCTOU double-submits, retry storms, crash recovery & 2x-10x load spikes. Triggers: /edgelord-chaos, race test, load."
 argument-hint: "[target-file-or-load-multiplier]"
 disable-model-invocation: true
 ---

@@ -1,10 +1,6 @@
 ---
 name: edgelord-redteam
-description: >
-  Branch 3 of EdgeLord (Ruckus Ronica / Ron): Cross-tenant IDOR authorization
-  bypass, [ext]->[int] bridge escape, shell argument injection, SSRF allow-list
-  bypass, and indirect prompt/tool injection red-teaming. Use for
-  "/edgelord-redteam", "red-team this", "test IDOR", or "test prompt injection".
+description: "Cross-tenant IDOR, [ext]->[int] escape, shell injection, SSRF, prompt injection & DLP audit. Triggers: /edgelord-redteam, red-team, IDOR."
 argument-hint: "[target-bridge-or-module]"
 disable-model-invocation: true
 ---

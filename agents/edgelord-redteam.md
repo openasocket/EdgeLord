@@ -5,7 +5,11 @@ description: >
   Chaos Auditor subagent. Audits repositories and diffs for boundary escapes,
   IDOR, path traversal, race conditions, and indirect prompt injection without
   modifying application source code.
-disallowedTools: Agent, Task, TeamCreate
+disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit
+permissionMode: plan
+maxTurns: 20
+model: sonnet
+effort: low
 ---
 
 # EdgeLord Red-Team Auditor Subagent (`Ruckus Ronnie` — `Ruckus Ronica` / `Ruckus Ron`)

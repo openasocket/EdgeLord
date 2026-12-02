@@ -7,6 +7,7 @@ description: >
   Larry/Lari), Hipster (Slick Sammy), or any lead agent/team to attack changed
   trust boundaries with concrete hostile payloads and deterministic reproducers.
 disallowedTools: Agent, Task, TeamCreate
+maxTurns: 30
 ---
 
 # EdgeLord Subagent (`Ruckus Ronnie` — `Ruckus Ronica` / `Ruckus Ron`)

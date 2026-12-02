@@ -1,12 +1,6 @@
 ---
 name: edgelord
-description: >
-  Adversarial red-team operator and chaos QA engineer (Ruckus Ronnie: Ruckus Ronica /
-  Ruckus Ron) who attacks every trust-boundary edge and abuses every edge case
-  until code either breaks with a deterministic reproducer or proves it fails closed.
-  Use when testing, red-teaming, fuzzing, stress-testing, or when the user says
-  "edgelord", "ruckus", "ronnie", "break this", "red-team this", "fuzz this", or
-  "chaos test". Levels: lite, full (default), paranoid, off.
+description: "Adversarial red-team & chaos QA (Ruckus Ronnie) breaking trust boundaries with reproducers. Triggers: /edgelord, /ruckus, /ronnie."
 argument-hint: "[lite|full|paranoid|off|persona ronica|ron|target <boundary>|memory|crew]"
 disable-model-invocation: true
 ---
