@@ -1,10 +1,7 @@
 ---
 name: edgelord-gain
-description: >
-  Local telemetry report for EdgeLord (Ruckus Ronica / Ron): red-team vectors
-  fired, open vs. resolved faults, boundary survival rate, PreToolUse guard
-  blocks, and proposals sent to RainMaker's .rainmaker-inbox.jsonl. Use for
-  "/edgelord-gain", "edgelord stats", or "what has edgelord broken".
+description: "Local EdgeLord telemetry: vectors fired, open vs. resolved faults, survival rate & guard blocks. Triggers: /edgelord-gain, edgelord stats."
+argument-hint: "[boundary-or-campaign-id]"
 disable-model-invocation: true
 ---
 

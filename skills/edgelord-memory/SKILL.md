@@ -1,13 +1,6 @@
 ---
 name: edgelord-memory
-description: >
-  Unified $CREW_CONFIG_DIR (~/.config/crew) 3-Tier Memory Inspector for EdgeLord
-  (Ruckus Ronica / Ruckus Ron): inspect, pin, edit, forget, and reset bounded
-  Tier-1 buckets (preferences.jsonl, insights.jsonl, learned-skills/<slug>.md,
-  dead-ends.jsonl), Tier-2 team/enclave shared memory, and Tier-3 Training-Free
-  GRPO signals while auditing Hard Compliance Compartment Wall isolation and
-  Anti-Memory-Poisoning Gate integrity. Use for "/edgelord-memory", "inspect
-  memory", "pin preference", "forget memory", or "reset memory".
+description: "Inspect, pin, edit, forget & reset EdgeLord $CREW_CONFIG_DIR 3-tier memory & enclaves. Triggers: /edgelord-memory, inspect/reset memory."
 argument-hint: "[inspect [bucket]|pin <bucket> <id>|unpin <bucket> <id>|edit <bucket> <id> <text>|forget <bucket> <id>|reset [bucket] [--keep-pinned]]"
 disable-model-invocation: true
 ---

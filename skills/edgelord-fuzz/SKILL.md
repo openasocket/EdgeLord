@@ -1,11 +1,6 @@
 ---
 name: edgelord-fuzz
-description: >
-  Branch 1 of EdgeLord (Ruckus Ronica / Ron): Hostile input, path traversal,
-  symlink escape, prototype-pollution, UTF-8/null-byte, and serializer/template
-  fuzzing against external ingress and internal data boundaries. Use for
-  "/edgelord-fuzz", "fuzz this parser", "test path traversal", or "break this
-  sanitizer".
+description: "Hostile input, path traversal, symlink escape, proto-pollution & serializer fuzzing. Triggers: /edgelord-fuzz, fuzz parser, test traversal."
 argument-hint: "[target-file-or-boundary]"
 disable-model-invocation: true
 ---

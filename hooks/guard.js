@@ -1,15 +1,18 @@
 'use strict';
 const _act = require('./activation');
 // PreToolUse guard for EdgeLord (Ruckus Ron / Ronica).
-//   full:     blocks hard-coded secrets, ALL writes/mutations under .ai-audit/**, dynamic sibling Crew &
-//             DomainCraft stores (from $CREW_CONFIG_DIR/registry/personas/*.json + 13-persona fallback) and
-//             .crew.json, uncensored .edgelord.json / .rainmaker-inbox.jsonl writes (including JSON unicode-escaped
-//             local paths \u002fUsers\u002f... and Base64-encoded secrets ghp_...), happy-path mock cheats,
-//             and Anti-Memory-Poisoning / Hard Compliance Compartment Wall breaches in $CREW_CONFIG_DIR.
-//   paranoid: also blocks pipe-to-shell installs, disabled TLS checks, world-writable permissions, skipped git hooks,
-//             and literal credentials.
+//   full:     blocks hard-coded secrets + literal credentials (GENERIC_SECRET), UNSAFE_SHELL/UNSAFE_CODE,
+//             ALL writes/mutations/symlinks under .ai-audit/**, dynamic sibling Crew & DomainCraft stores
+//             (from $CREW_CONFIG_DIR/registry/personas/*.json + 13-persona fallback) and .crew.json (with
+//             fs.realpathSync symlink resolution & `ln`/`ln -s` source inspection), uncensored .edgelord.json /
+//             .rainmaker-inbox.jsonl writes (including JSON unicode-escaped local paths \u002fUsers\u002f... and
+//             Base64-encoded secrets ghp_...), happy-path mock cheats, and Anti-Memory-Poisoning / Hard
+//             Compliance Compartment Wall breaches in $CREW_CONFIG_DIR across Claude, Codex (`apply_patch`),
+//             and Grok (`run_terminal_command`, `search_replace`, `create_file`).
+//   paranoid: same full guard posture with paranoid rule verbosity.
 //   lite/off: does nothing.
 
+const fs = require('fs');
 const path = require('path');
 const { readInput, readLevel, resolveCrewConfigDir, recordGuardBlock, emitDeny,   stateDir,
   defaultLevel,
@@ -66,8 +69,29 @@ const HAPPY_PATH_MOCK_CHEAT = new RegExp(
   `\\b[\\w$]+\\.${BOUNDARY_METHODS}\\s*=\\s*(?:(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>|(?:async\\s+)?function\\b|(?:jest|vi|sinon)\\.(?:fn|stub)\\b))`
 );
 
-const FILE_TOOLS = new Set(['write', 'edit', 'multiedit', 'multi_edit', 'notebookedit', 'notebook_edit', 'write_file', 'edit_file']);
-const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'terminal']);
+const FILE_TOOLS = new Set([
+  'write',
+  'edit',
+  'multiedit',
+  'multi_edit',
+  'notebookedit',
+  'notebook_edit',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'search_replace',
+  'apply_patch',
+  'patch_file',
+]);
+const SHELL_TOOLS = new Set([
+  'bash',
+  'shell',
+  'run_command',
+  'run_terminal_command',
+  'terminal',
+  'exec_command',
+  'shell_command',
+]);
 
 // Static built-in 12 sibling stores + .crew.json (preserved for backward-compatible exports).
 const CREW_SIBLING_STORE_FILES = Object.freeze(
@@ -111,21 +135,249 @@ function isShellTool(tool) {
   return SHELL_TOOLS.has(normalizeTool(tool));
 }
 
-function extractFilePath(input) {
-  const i = input || {};
-  return String(i.file_path || i.filePath || i.notebook_path || i.notebookPath || i.path || i.target_file || '');
+function extractApplyPatchTargets(patchText) {
+  const paths = [];
+  const text = String(patchText || '');
+  const re = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/gm;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const p = m[1].trim();
+    if (p) paths.push(p);
+  }
+  return paths;
 }
 
-function normalizePosix(p) {
+function extractFilePath(input) {
+  const i = input || {};
+  return String(i.file_path || i.filePath || i.notebook_path || i.notebookPath || i.path || i.Path || i.target_file || '');
+}
+
+function extractFilePaths(tool, input) {
+  const t = normalizeTool(tool);
+  const i = input || {};
+  if (t === 'apply_patch' || t === 'patch_file') {
+    const rawPatch = String(i.patch ?? i.input ?? i.content ?? i.diff ?? '');
+    const targets = extractApplyPatchTargets(rawPatch);
+    const direct = extractFilePath(i);
+    if (direct) targets.push(direct);
+    return [...new Set(targets)];
+  }
+  const single = extractFilePath(i);
+  return single ? [single] : [];
+}
+
+function normalizePosix(p, cwdPosix = '') {
   let s = stripInvisibleChars(String(p || '')).trim();
   if (!s) return '';
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1);
+  }
   if (s.includes('\\u') || s.includes('\\U') || s.includes('\\x') || s.includes('\\X')) {
     s = decodeJsonEscapes(s);
   }
   if (s.includes('%')) {
     s = decodeUrlPercent(s);
   }
-  return path.posix.normalize(s.replace(/\\/g, '/'));
+  s = s.replace(/\\/g, '/');
+  if (cwdPosix && !s.startsWith('/') && !/^[A-Za-z]:\//.test(s)) {
+    return path.posix.normalize(path.posix.join(cwdPosix, s));
+  }
+  return path.posix.normalize(s);
+}
+
+/**
+ * Resolves symlinks on existing files or nearest existing ancestor directories (`fs.realpathSync`)
+ * so writing through a symlink pointing into `.ai-audit/**`, `.crew.json`, or sibling stores cannot evade guards.
+ */
+function resolveRealPathBestEffort(rawPath, cwd = process.cwd()) {
+  const norm = normalizePosix(rawPath);
+  if (!norm) return '';
+  const abs = path.isAbsolute(norm) ? norm : path.resolve(cwd || process.cwd(), norm);
+  try {
+    return fs.realpathSync(abs).replace(/\\/g, '/');
+  } catch {
+    const suffix = [];
+    let cur = abs;
+    for (let depth = 0; depth < 32; depth += 1) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      suffix.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...suffix).replace(/\\/g, '/');
+      } catch {
+        continue;
+      }
+    }
+    return abs.replace(/\\/g, '/');
+  }
+}
+
+function splitShellSegments(command) {
+  const s = String(command || '');
+  const segments = [];
+  let cur = '';
+  let quote = null;
+  let esc = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (esc) { cur += ch; esc = false; continue; }
+    if (ch === '\\' && quote !== "'") { cur += ch; esc = true; continue; }
+    if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === ';' || ch === '\n') { if (cur.trim()) segments.push(cur.trim()); cur = ''; continue; }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '|' && next !== '>') { if (cur.trim()) segments.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function tokenizeShell(segment) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let esc = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (esc) { cur += ch; esc = false; continue; }
+    if (ch === '\\' && quote !== "'") { esc = true; continue; }
+    if (quote) { if (ch === quote) quote = null; else cur += ch; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) { if (cur) { tokens.push(cur); cur = ''; } continue; }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function extractShellMutatedPaths(command) {
+  const targets = [];
+  const raw = String(command || '');
+  if (!raw.trim()) return targets;
+
+  const redirRe = /(?:^|[^<])(?:\d+|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+  let m;
+  while ((m = redirRe.exec(raw)) !== null) {
+    const t = m[1];
+    if (t && !t.startsWith('&')) {
+      targets.push({ op: 'redirect', raw: t, norm: normalizePosix(t), line: lineOf(raw, m.index) });
+    }
+  }
+
+  let simCwd = '';
+  for (const seg of splitShellSegments(raw)) {
+    const segRedirRe = /(?:^|[^<])(?:\d+|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+    let rm;
+    while ((rm = segRedirRe.exec(seg)) !== null) {
+      const t = rm[1];
+      if (t && !t.startsWith('&') && simCwd) {
+        targets.push({ op: 'redirect', raw: t, norm: normalizePosix(t, simCwd), line: 1 });
+      }
+    }
+
+    const tokens = tokenizeShell(seg);
+    if (!tokens.length) continue;
+    let idx = 0;
+    while (idx < tokens.length) {
+      const tk = tokens[idx];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tk)) { idx += 1; continue; }
+      if (tk === 'sudo' || tk === 'env' || tk === 'command' || tk === 'nohup') {
+        idx += 1;
+        while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) continue;
+    const cmd = path.posix.basename(tokens[idx]).toLowerCase();
+    const args = tokens.slice(idx + 1);
+
+    if (cmd === 'cd' && args[0]) {
+      simCwd = normalizePosix(args[0], simCwd);
+      continue;
+    }
+    const pushTarget = (op, p) => {
+      if (!p || p === '-' || p === '--') return;
+      targets.push({ op, raw: p, norm: normalizePosix(p, simCwd), line: 1 });
+    };
+
+    if (['rm', 'unlink', 'shred', 'rmdir', 'touch', 'chmod', 'chown', 'chattr', 'sponge', 'tee'].includes(cmd)) {
+      for (const a of args) if (!a.startsWith('-')) pushTarget(cmd, a);
+    } else if (cmd === 'truncate') {
+      for (let i = 0; i < args.length; i += 1) {
+        if (['-s', '--size', '-r', '--reference'].includes(args[i])) { i += 1; continue; }
+        if (!args[i].startsWith('-')) pushTarget('truncate', args[i]);
+      }
+    } else if (cmd === 'mv') {
+      for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === '-t' || args[i] === '--target-directory') { if (args[i + 1]) pushTarget('mv', args[i + 1]); i += 1; continue; }
+        if (args[i].startsWith('--target-directory=')) { pushTarget('mv', args[i].slice('--target-directory='.length)); continue; }
+        if (!args[i].startsWith('-')) pushTarget('mv', args[i]);
+      }
+    } else if (cmd === 'cp' || cmd === 'install' || cmd === 'ln') {
+      const pos = [];
+      let targetDir = null;
+      for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === '-t' || args[i] === '--target-directory') { targetDir = args[i + 1] || null; i += 1; continue; }
+        if (args[i].startsWith('--target-directory=')) { targetDir = args[i].slice('--target-directory='.length); continue; }
+        if (!args[i].startsWith('-')) pos.push(args[i]);
+      }
+      if (targetDir) {
+        pushTarget(cmd, targetDir);
+        for (const src of pos) {
+          if (cmd === 'ln') pushTarget('ln-source', src);
+          pushTarget(cmd, path.posix.join(normalizePosix(targetDir, simCwd), path.posix.basename(normalizePosix(src))));
+        }
+      } else if (pos.length >= 2) {
+        const dest = pos[pos.length - 1];
+        pushTarget(cmd, dest);
+        for (let i = 0; i < pos.length - 1; i += 1) {
+          // EL-01: inspect `ln` / `ln -s` source args so symlinks pointing into `.ai-audit/` or `.crew.json` are blocked!
+          if (cmd === 'ln') pushTarget('ln-source', pos[i]);
+          pushTarget(cmd, path.posix.join(normalizePosix(dest, simCwd), path.posix.basename(normalizePosix(pos[i]))));
+        }
+      } else if (pos.length === 1) {
+        pushTarget(cmd, pos[0]);
+      }
+    } else if (cmd === 'dd') {
+      for (const a of args) if (a.startsWith('of=')) pushTarget('dd', a.slice(3));
+    } else if (cmd === 'sed' || cmd === 'gsed') {
+      if (args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='))) {
+        for (const a of args) {
+          if (!a.startsWith('-') && a !== '' && (a.includes('/') || a.includes('.ai-audit') || a.endsWith('.json') || a.endsWith('.jsonl') || a.endsWith('.yaml'))) {
+            pushTarget('sed -i', a);
+          }
+        }
+      }
+    } else if (cmd === 'perl' && args.some((a) => /^-[a-zA-Z]*i/.test(a))) {
+      for (const a of args) if (!a.startsWith('-')) pushTarget('perl -i', a);
+    } else if (cmd === 'git') {
+      const sub = (args[0] || '').toLowerCase();
+      if (['rm', 'mv', 'clean', 'checkout', 'restore'].includes(sub)) {
+        for (const a of args.slice(1)) if (!a.startsWith('-')) pushTarget(`git ${sub}`, a);
+      }
+    } else if (['node', 'python', 'python3', 'ruby'].includes(cmd)) {
+      if (/\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rmSync|rmdirSync|renameSync|truncateSync|copyFileSync|symlinkSync|symlink|createWriteStream|os\.remove|os\.unlink|os\.symlink|shutil\.rmtree|Path\([^)]+\)\.write_|open\([^)]*['"][wax+])/i.test(seg)) {
+        const quoted = seg.match(/["']([^"'\n]+)["']/g) || [];
+        for (const q of quoted) {
+          const inner = q.slice(1, -1);
+          if (inner.includes('.ai-audit') || inner.includes('.crew.json') || inner.includes('memory/') || inner.includes('enclaves/') || inner.endsWith('.json') || inner.endsWith('.jsonl')) {
+            pushTarget(`${cmd}-fs`, inner);
+          }
+        }
+      }
+    }
+  }
+  return targets;
 }
 
 function normalizeShellTokens(rawCmd) {
@@ -181,13 +433,14 @@ function buildSiblingStoreRegexes(stores) {
   };
 }
 
-function findCrewStoreTamper(tool, input, env = process.env) {
+function findCrewStoreTamper(tool, input, env = process.env, cwd = undefined) {
   const i = input || {};
+  const resolvedCwd = cwd || i.cwd || process.cwd();
   const stores = getProtectedSiblingStores(env);
   const rx = buildSiblingStoreRegexes(stores);
 
   if (isShellTool(tool)) {
-    const rawCmd = String(i.command || i.cmd || '');
+    const rawCmd = String(i.command ?? i.cmd ?? i.CommandLine ?? '');
     const normCmd = normalizeShellTokens(rawCmd).replace(rx.normRe, (m) => normalizePosix(m));
     const m = rx.shellRe.exec(normCmd);
     if (m) {
@@ -198,18 +451,32 @@ function findCrewStoreTamper(tool, input, env = process.env) {
         line: lineOf(normCmd, m.index),
       };
     }
+    for (const hit of extractShellMutatedPaths(rawCmd)) {
+      for (const candidate of [hit.norm, resolveRealPathBestEffort(hit.norm || hit.raw, resolvedCwd)]) {
+        if (candidate && rx.pathRe.test(candidate)) {
+          return {
+            store: path.posix.basename(candidate),
+            where: `this command (${hit.op}: ${hit.norm || hit.raw})`,
+            line: hit.line || 1,
+          };
+        }
+      }
+    }
     return null;
   }
   if (isFileWriteTool(tool)) {
-    const rawPath = extractFilePath(i);
-    if (!rawPath) return null;
-    const norm = normalizePosix(rawPath);
-    if (rx.pathRe.test(norm)) {
-      return {
-        store: path.posix.basename(norm),
-        where: rawPath,
-        line: 1,
-      };
+    for (const rawPath of extractFilePaths(tool, i)) {
+      const norm = normalizePosix(rawPath);
+      const real = resolveRealPathBestEffort(rawPath, resolvedCwd);
+      for (const candidate of [norm, real]) {
+        if (candidate && rx.pathRe.test(candidate)) {
+          return {
+            store: path.posix.basename(candidate),
+            where: rawPath,
+            line: 1,
+          };
+        }
+      }
     }
   }
   return null;
@@ -222,10 +489,11 @@ function extractShellWritePayload(cmd, targetFile) {
   return m ? m[2] : null;
 }
 
-function findVibesTamper(tool, input) {
+function findVibesTamper(tool, input, cwd = undefined) {
   const i = input || {};
+  const resolvedCwd = cwd || i.cwd || process.cwd();
   if (isShellTool(tool)) {
-    const rawCmd = String(i.command || i.cmd || '');
+    const rawCmd = String(i.command ?? i.cmd ?? i.CommandLine ?? '');
     const normCmd = normalizeShellTokens(rawCmd).replace(/[^\s;&|"'`]*\.ai-audit(?:\/[^\s;&|"'`]*)*/gi, (m) => normalizePosix(m));
     const m = VIBES_ANY_SHELL.exec(normCmd);
     if (m) return { where: 'this command', line: lineOf(normCmd, m.index) };
@@ -233,44 +501,56 @@ function findVibesTamper(tool, input) {
     if (/\bcd\s+['"]?[^\s;&|'"]*\.ai-audit(?:\/[^\s;&|'"]*)?['"]?\s*(?:&&|;|\n)[\s\S]*?(?:>>?|\b(?:rm|mv|cp|tee|touch|sed|truncate|dd|shred|node|python3?)\b)/i.test(normCmd)) {
       return { where: 'this command', line: 1 };
     }
+    // EL-01: inspect tokenized shell targets (including `ln`/`ln -s` source args) and resolve symlinks via fs.realpathSync
+    for (const hit of extractShellMutatedPaths(rawCmd)) {
+      const real = resolveRealPathBestEffort(hit.norm || hit.raw, resolvedCwd);
+      if (VIBES_ANY_PATH.test(hit.norm) || VIBES_ANY_PATH.test(real)) {
+        return { where: `this command (${hit.op}: ${hit.norm || hit.raw})`, line: hit.line || 1 };
+      }
+    }
     return null;
   }
   if (isFileWriteTool(tool)) {
-    const rawPath = extractFilePath(i);
-    if (!rawPath) return null;
-    const norm = normalizePosix(rawPath);
-    if (VIBES_ANY_PATH.test(norm)) return { where: rawPath, line: 1 };
+    for (const rawPath of extractFilePaths(tool, i)) {
+      const norm = normalizePosix(rawPath);
+      const real = resolveRealPathBestEffort(rawPath, resolvedCwd);
+      if (VIBES_ANY_PATH.test(norm) || VIBES_ANY_PATH.test(real)) {
+        return { where: rawPath, line: 1 };
+      }
+    }
   }
   return null;
 }
 
-function findMemoryPolicyViolation(tool, input, text, env = process.env) {
+function findMemoryPolicyViolation(tool, input, text, env = process.env, cwd = undefined) {
   if (!isFileWriteTool(tool)) return null;
-  const rawPath = extractFilePath(input);
-  if (!rawPath) return null;
-  const norm = normalizePosix(rawPath);
+  const resolvedCwd = cwd || (input && input.cwd) || process.cwd();
   const crewDir = normalizePosix(resolveCrewConfigDir(env)).replace(/\/+$/, '');
+  for (const rawPath of extractFilePaths(tool, input)) {
+    for (const norm of [normalizePosix(rawPath), resolveRealPathBestEffort(rawPath, resolvedCwd)]) {
+      if (!norm) continue;
+      const inCrewMemory =
+        norm === `${crewDir}/memory` ||
+        norm.startsWith(`${crewDir}/memory/`) ||
+        /(?:^|\/)\.config\/crew\/memory(?:\/|$)/i.test(norm);
+      const inCrewEnclave =
+        norm === `${crewDir}/enclaves` ||
+        norm.startsWith(`${crewDir}/enclaves/`) ||
+        /(?:^|\/)enclaves\/[^/]+(?:\/|$)/i.test(norm);
+      if (!inCrewMemory && !inCrewEnclave) continue;
 
-  const inCrewMemory =
-    norm === `${crewDir}/memory` ||
-    norm.startsWith(`${crewDir}/memory/`) ||
-    /(?:^|\/)\.config\/crew\/memory(?:\/|$)/i.test(norm);
-  const inCrewEnclave =
-    norm === `${crewDir}/enclaves` ||
-    norm.startsWith(`${crewDir}/enclaves/`) ||
-    /(?:^|\/)enclaves\/[^/]+(?:\/|$)/i.test(norm);
-  if (!inCrewMemory && !inCrewEnclave) return null;
-
-  const isProtectedBucket = /(?:^|\/)(?:preferences\.jsonl|learned-skills\/[^/]+\.md)$/i.test(norm);
-  if (isProtectedBucket && (UNTRUSTED_PAYLOAD_RE.test(text) || /"trustTier"\s*:\s*"untrusted"/i.test(text))) {
-    return `Anti-Memory-Poisoning Gate violation (${rawPath}): untrusted external/event data cannot mutate preferences.jsonl or learned-skills/`;
-  }
-  if (inCrewMemory && !inCrewEnclave && REGULATED_MARKING_RE.test(text)) {
-    return `Hard Compliance Compartment Wall violation (${rawPath}): regulated markings (CUI//, ITAR, HIPAA-PHI, PCI-PAN) cannot be written outside enclaves/<enclave-id>/`;
-  }
-  const sens = findSensitiveViolation(text);
-  if (sens) {
-    return `Memory censorship violation (${rawPath}): sensitive value or local path [${sens.view}] ("${sens.match.slice(0, 24)}...")`;
+      const isProtectedBucket = /(?:^|\/)(?:preferences\.jsonl|learned-skills\/[^/]+\.md)$/i.test(norm);
+      if (isProtectedBucket && (UNTRUSTED_PAYLOAD_RE.test(text) || /"trustTier"\s*:\s*"untrusted"/i.test(text))) {
+        return `Anti-Memory-Poisoning Gate violation (${rawPath}): untrusted external/event data cannot mutate preferences.jsonl or learned-skills/`;
+      }
+      if (inCrewMemory && !inCrewEnclave && REGULATED_MARKING_RE.test(text)) {
+        return `Hard Compliance Compartment Wall violation (${rawPath}): regulated markings (CUI//, ITAR, HIPAA-PHI, PCI-PAN) cannot be written outside enclaves/<enclave-id>/`;
+      }
+      const sens = findSensitiveViolation(text);
+      if (sens) {
+        return `Memory censorship violation (${rawPath}): sensitive value or local path [${sens.view}] ("${sens.match.slice(0, 24)}...")`;
+      }
+    }
   }
   return null;
 }
@@ -280,7 +560,8 @@ function findSecret(text, level) {
     const m = re.exec(text);
     if (m) return { kind, line: lineOf(text, m.index) };
   }
-  if (level === 'paranoid') {
+  // EL-04: GENERIC_SECRET active at default `full` level (and `paranoid`)
+  if (!level || level === 'full' || level === 'paranoid') {
     const m = GENERIC_SECRET.exec(text);
     if (m && !PLACEHOLDER.test(m[1])) return { kind: 'credential assigned a literal value', line: lineOf(text, m.index) };
   }
@@ -394,30 +675,47 @@ function payload(tool, input) {
   switch (normalizeTool(tool)) {
     case 'write':
     case 'write_file':
+    case 'create_file':
       return i.content ?? i.Content ?? '';
     case 'edit':
     case 'edit_file':
-      return i.new_string ?? i.newString ?? i.replacement ?? '';
+    case 'search_replace':
+      return i.new_string ?? i.newString ?? i.replacement ?? i.Replacement ?? i.new_str ?? '';
     case 'multiedit':
     case 'multi_edit':
       return (i.edits || []).map((e) => e && (e.new_string ?? e.newString ?? e.replacement)).join('\n');
     case 'notebookedit':
     case 'notebook_edit':
       return i.new_source ?? i.newSource ?? i.content ?? '';
+    case 'apply_patch':
+    case 'patch_file': {
+      const raw = String(i.patch ?? i.input ?? i.content ?? i.diff ?? '');
+      // Inspect added lines only so existing context lines don't false-positive on old lines
+      return raw
+        .split('\n')
+        .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+        .map((l) => l.slice(1))
+        .join('\n');
+    }
     case 'bash':
     case 'shell':
     case 'run_command':
+    case 'run_terminal_command':
     case 'terminal':
-      return i.command ?? i.cmd ?? '';
+    case 'exec_command':
+    case 'shell_command':
+      return i.command ?? i.cmd ?? i.CommandLine ?? '';
     default:
       return '';
   }
 }
 
-function check(tool, input, level, env = process.env) {
+function check(tool, input, level, env = process.env, options = {}) {
   if (level !== 'full' && level !== 'paranoid') return null;
 
-  const vibes = findVibesTamper(tool, input);
+  const cwd = (options && options.cwd) || (input && input.cwd) || process.cwd();
+
+  const vibes = findVibesTamper(tool, input, cwd);
   if (vibes) {
     return `edgelord blocked this ${tool}: it modifies or deletes an immutable VIBES provenance or evidence artifact under .ai-audit/** (${vibes.where}, line ${vibes.line}). ` +
       'ALL files under .ai-audit/ are strictly read-only content-addressed audit records owned by VIBES hooks and CLIs.';
@@ -425,47 +723,51 @@ function check(tool, input, level, env = process.env) {
 
   // Single-Owner Store Enforcement: EdgeLord only writes .edgelord.json and appends to .rainmaker-inbox.jsonl.
   // Dynamically protects .crew.json, all 12 built-in sibling stores, and every registered peer/DomainCraft store.
-  const crewTamper = findCrewStoreTamper(tool, input, env);
+  const crewTamper = findCrewStoreTamper(tool, input, env, cwd);
   if (crewTamper) {
     return `edgelord blocked this ${tool} to ${crewTamper.store}: Single-Owner Store Rule violation (${crewTamper.where}, line ${crewTamper.line}). EdgeLord (Ruckus Ronnie) is the sole writer of .edgelord.json, treats .crew.json and all sibling Crew/DomainCraft stores as read-only, and may only append fault proposals to .rainmaker-inbox.jsonl.`;
   }
 
   const text = String(payload(tool, input) || '');
   if (!text) return null;
-  const where = isShellTool(tool) ? 'this command' : (extractFilePath(input) || 'this file');
-  const normWhere = isFileWriteTool(tool) ? normalizePosix(where) : where;
+  const targetPaths = isFileWriteTool(tool) ? extractFilePaths(tool, input) : [];
+  const where = isShellTool(tool) ? 'this command' : (targetPaths[0] || 'this file');
 
-  const memViolation = findMemoryPolicyViolation(tool, input, text, env);
+  const memViolation = findMemoryPolicyViolation(tool, input, text, env, cwd);
   if (memViolation) {
     return `edgelord blocked this ${tool}: ${memViolation}.`;
   }
 
-  if (isFileWriteTool(tool) && /(?:^|\/)\.edgelord\.json$/i.test(normWhere)) {
+  if (isFileWriteTool(tool)) {
     const tNorm = normalizeTool(tool);
-    if (tNorm === 'write' || tNorm === 'write_file') {
-      const badCfg = checkEdgelordJson(text);
-      if (badCfg) {
-        return `edgelord blocked this ${tool} to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
+    const isWholeFileWrite = tNorm === 'write' || tNorm === 'write_file' || tNorm === 'create_file';
+    for (const rawTarget of targetPaths) {
+      const candidates = [normalizePosix(rawTarget), resolveRealPathBestEffort(rawTarget, cwd)];
+      if (candidates.some((c) => /(?:^|\/)\.edgelord\.json$/i.test(c))) {
+        if (isWholeFileWrite) {
+          const badCfg = checkEdgelordJson(text);
+          if (badCfg) {
+            return `edgelord blocked this ${tool} to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
+          }
+        } else {
+          const violation = findSensitiveViolation(text);
+          if (violation) {
+            return `edgelord blocked this ${tool} to .edgelord.json: sensitive value or absolute path/URL [${violation.view}] ("${violation.match.slice(0, 24)}...") in .edgelord.json. Keep .edgelord.json strictly censored.`;
+          }
+        }
       }
-    } else {
-      const violation = findSensitiveViolation(text);
-      if (violation) {
-        return `edgelord blocked this ${tool} to .edgelord.json: sensitive value or absolute path/URL [${violation.view}] ("${violation.match.slice(0, 24)}...") in .edgelord.json. Keep .edgelord.json strictly censored.`;
-      }
-    }
-  }
-
-  if (isFileWriteTool(tool) && /(?:^|\/)\.rainmaker-inbox\.jsonl$/i.test(normWhere)) {
-    const tNorm = normalizeTool(tool);
-    if (tNorm === 'write' || tNorm === 'write_file') {
-      const badCrew = checkCrewStoreJson(text, normWhere);
-      if (badCrew) {
-        return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: ${badCrew}. Crew inbox records must never contain secrets, URLs, internal hostnames, IPs, or absolute local paths.`;
-      }
-    } else {
-      const violation = findSensitiveViolation(text);
-      if (violation) {
-        return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: contains a URL, internal hostname, IP address, email, secret, or absolute local path [${violation.view}]. Crew inbox records must stay strictly censored.`;
+      if (candidates.some((c) => /(?:^|\/)\.rainmaker-inbox\.jsonl$/i.test(c))) {
+        if (isWholeFileWrite) {
+          const badCrew = checkCrewStoreJson(text, normalizePosix(rawTarget));
+          if (badCrew) {
+            return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: ${badCrew}. Crew inbox records must never contain secrets, URLs, internal hostnames, IPs, or absolute local paths.`;
+          }
+        } else {
+          const violation = findSensitiveViolation(text);
+          if (violation) {
+            return `edgelord blocked this ${tool} to .rainmaker-inbox.jsonl: contains a URL, internal hostname, IP address, email, secret, or absolute local path [${violation.view}]. Crew inbox records must stay strictly censored.`;
+          }
+        }
       }
     }
   }
@@ -506,9 +808,11 @@ function check(tool, input, level, env = process.env) {
     }
   }
 
-  const mockCheat = findHappyPathMockCheat(text, where);
-  if (mockCheat) {
-    return `edgelord blocked this ${tool} (${where}, line ${mockCheat.line}): No-Happy-Path-Mocks gate violation. Hostile tests must execute the real parser, guard, path canonicalizer, or auth check—never stub or mock out the security boundary under test.`;
+  for (const target of (targetPaths.length ? targetPaths : [where])) {
+    const mockCheat = findHappyPathMockCheat(text, target);
+    if (mockCheat) {
+      return `edgelord blocked this ${tool} (${target}, line ${mockCheat.line}): No-Happy-Path-Mocks gate violation. Hostile tests must execute the real parser, guard, path canonicalizer, or auth check—never stub or mock out the security boundary under test.`;
+    }
   }
 
   const secret = findSecret(text, level);
@@ -523,26 +827,33 @@ function check(tool, input, level, env = process.env) {
       return `edgelord blocked this ${tool}: Source DLP violation — ${dlp.kind} (${where}, line ${dlp.line}). ` +
         'Never write real-format SSNs or Luhn-valid card PANs even inside comments or example fixtures; use masked placeholders (XXX-XX-XXXX, 4XXX-XXXX-XXXX-XXXX).';
     }
-    const innerHtmlSink = findDynamicInnerHtml(text, where);
-    if (innerHtmlSink) {
-      return `edgelord blocked this ${tool}: DOM sink violation — ${innerHtmlSink.kind} (${where}, line ${innerHtmlSink.line}). ` +
-        'Build DOM nodes safely with textContent / createElement (only empty string clearing `= ""` is allowed).';
+    for (const target of (targetPaths.length ? targetPaths : [where])) {
+      const innerHtmlSink = findDynamicInnerHtml(text, target);
+      if (innerHtmlSink) {
+        return `edgelord blocked this ${tool}: DOM sink violation — ${innerHtmlSink.kind} (${target}, line ${innerHtmlSink.line}). ` +
+          'Build DOM nodes safely with textContent / createElement (only empty string clearing `= ""` is allowed).';
+      }
     }
   }
 
-  if (level === 'paranoid') {
-    const unsafe = findUnsafe(text, isShellTool(tool) ? UNSAFE_SHELL : UNSAFE_CODE);
-    if (unsafe) {
-      return `edgelord (paranoid) blocked this ${tool}: ${unsafe.kind} (${where}, line ${unsafe.line}).`;
-    }
+  // EL-04: UNSAFE_SHELL & UNSAFE_CODE active at default `full` level (as well as `paranoid`)
+  const unsafe = findUnsafe(text, isShellTool(tool) ? UNSAFE_SHELL : UNSAFE_CODE);
+  if (unsafe) {
+    return `edgelord (${level}) blocked this ${tool}: ${unsafe.kind} (${where}, line ${unsafe.line}).`;
   }
   return null;
 }
 
 module.exports = {
+  FILE_TOOLS,
+  SHELL_TOOLS,
   CREW_SIBLING_STORE_FILES,
   PROTECTED_SIBLING_STORES,
   getProtectedSiblingStores,
+  extractApplyPatchTargets,
+  extractFilePaths,
+  extractShellMutatedPaths,
+  resolveRealPathBestEffort,
   check,
   findSecret,
   isLuhnValid,
@@ -566,7 +877,9 @@ if (require.main === module) {
       defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
     });
     if (!_actRes.active) return;
-    const reason = check(input.tool_name, input.tool_input, _actRes.level, process.env);
+    const reason = check(input.tool_name, input.tool_input, _actRes.level, process.env, {
+      cwd: input.cwd || process.cwd(),
+    });
     if (reason) {
       const kind = reason.includes('VIBES')
         ? 'vibes-tamper'
@@ -582,7 +895,7 @@ if (require.main === module) {
                   ? 'source-dlp'
                   : reason.includes('DOM sink')
                     ? 'dom-xss-sink'
-                    : reason.includes('(paranoid)')
+                    : (reason.includes('(paranoid)') || reason.includes('(full) blocked'))
                       ? 'unsafe-op'
                       : 'secret';
       recordGuardBlock(input.session_id, kind, input.cwd || process.cwd());
