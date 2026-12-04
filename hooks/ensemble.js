@@ -11,6 +11,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {
+  assertNoAncestorSymlinks,
+  readRegularFileBoundedIfExists,
+  writeAtomicNoFollow,
+} = require('../lib/fs-safe');
+
+const MAX_CLAUDE_SETTINGS_BYTES = 1024 * 1024;
 
 const SUPPORTED_ENSEMBLE_HARNESSES = Object.freeze([
   'claude',
@@ -288,22 +295,13 @@ function loadRegisteredPersonas(env = process.env) {
     if (!PERSONA_ID_RE.test(expectedId) || RESERVED_PERSONA_IDS.has(expectedId)) continue;
 
     const fullPath = path.join(registryDir, fileName);
-    let st;
-    try {
-      st = fs.lstatSync(fullPath);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink() || !st.isFile()) continue;
-    if (st.size <= 0 || st.size > MAX_DESCRIPTOR_BYTES) continue;
-
     let rawText;
     try {
-      rawText = fs.readFileSync(fullPath, 'utf8');
+      rawText = readRegularFileBoundedIfExists(fullPath, MAX_DESCRIPTOR_BYTES, 'persona descriptor', registryDir);
     } catch {
       continue;
     }
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_DESCRIPTOR_BYTES) continue;
+    if (!rawText || Buffer.byteLength(rawText, 'utf8') <= 0 || Buffer.byteLength(rawText, 'utf8') > MAX_DESCRIPTOR_BYTES) continue;
 
     let parsed;
     try {
@@ -449,15 +447,16 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   let claudeEnabled = null;
   if (shouldScan('claude')) {
     const claudeSettingsPath = path.join(claudeRoot, 'settings.json');
-    if (safeExists(claudeSettingsPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
-        if (parsed && parsed.enabledPlugins && typeof parsed.enabledPlugins === 'object') {
+    try {
+      const rawSettings = readRegularFileBoundedIfExists(claudeSettingsPath, MAX_CLAUDE_SETTINGS_BYTES, 'claude settings.json');
+      if (rawSettings !== null) {
+        const parsed = JSON.parse(rawSettings);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.enabledPlugins && typeof parsed.enabledPlugins === 'object' && !Array.isArray(parsed.enabledPlugins)) {
           claudeEnabled = parsed.enabledPlugins;
         }
-      } catch {
-        /* ignore malformed settings */
       }
+    } catch {
+      /* ignore malformed or unsafe settings */
     }
   }
 
@@ -760,8 +759,10 @@ function isPersonaHydrated(personaId, sessionId, stateDirPath) {
 function markPersonaHydrated(personaId, sessionId, stateDirPath) {
   if (!stateDirPath) return;
   try {
-    fs.mkdirSync(stateDirPath, { recursive: true });
-    fs.writeFileSync(hydrationMarkerPath(stateDirPath, personaId, sessionId), "1");
+    const resolvedDir = path.resolve(stateDirPath);
+    assertNoAncestorSymlinks(resolvedDir, 'hydration state dir');
+    fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    writeAtomicNoFollow(hydrationMarkerPath(resolvedDir, personaId, sessionId), '1', 'hydration marker', 0o600);
   } catch { /* best-effort */ }
 }
 

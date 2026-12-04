@@ -6,7 +6,10 @@
 // orchestrator is driving an unrelated CREW_SOLO_PERSONA stage.
 
 const fs = require('fs');
-const { readInput, readLevel } = require('./lib');
+const path = require('path');
+const _act = require('./activation');
+const { assertNoAncestorSymlinks } = require('../lib/fs-safe');
+const { readInput, stateDir, defaultLevel } = require('./lib');
 
 const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 const CODE_FILE_RE = /(?:^|["'\\/\s])[^\s"'`]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|rb|php|sh|sql|html?)(?:["'\s,}]|$)/i;
@@ -14,28 +17,36 @@ const WRITE_TOOL_RE = /"name"\s*:\s*"(?:Write|Edit|MultiEdit|NotebookEdit|write_
 const EDGELORD_VERIFIED_RE = /(?:edgelord-redteam|edgelord-fuzz|edgelord-chaos|\[EDGELORD-REPORT\b|innerHTML\s+sink|source\s+comment\s+DLP)/i;
 
 function readTranscriptTail(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  if (!transcriptPath || typeof transcriptPath !== 'string' || !transcriptPath.trim()) return '';
+  let fd = null;
   try {
-    const st = fs.statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0) return '';
-    if (st.size <= MAX_TRANSCRIPT_BYTES) {
-      return fs.readFileSync(transcriptPath, 'utf8');
+    const resolved = path.resolve(transcriptPath);
+    assertNoAncestorSymlinks(resolved, 'transcript_path');
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(resolved, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return '';
+    const toRead = Math.min(st.size, MAX_TRANSCRIPT_BYTES);
+    const startPos = st.size > MAX_TRANSCRIPT_BYTES ? st.size - MAX_TRANSCRIPT_BYTES : 0;
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fs.readSync(fd, buf, offset, toRead - offset, startPos + offset);
+      if (n <= 0) break;
+      offset += n;
     }
-    const fd = fs.openSync(transcriptPath, 'r');
-    try {
-      const buf = Buffer.alloc(MAX_TRANSCRIPT_BYTES);
-      fs.readSync(fd, buf, 0, MAX_TRANSCRIPT_BYTES, st.size - MAX_TRANSCRIPT_BYTES);
-      return buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
+    return buf.subarray(0, offset).toString('utf8');
   } catch {
     return '';
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 
 function evaluateStopGate(input = {}, env = process.env) {
-  const safeInput = input || {};
+  const safeInput = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
   const safeEnv = env || process.env;
 
   if (safeEnv.EDGELORD_STOP_GATE === '0') return null;
@@ -46,7 +57,14 @@ function evaluateStopGate(input = {}, env = process.env) {
   const solo = String(safeEnv.CREW_SOLO_PERSONA || '').trim().toLowerCase();
   if (solo && solo !== 'edgelord') return null;
 
-  const level = readLevel(safeInput.session_id, safeEnv);
+  const sessionId = safeInput.session_id || safeInput.sessionId || '';
+  const act = _act.resolveActivation('edgelord', sessionId, safeEnv, {
+    personaStateDir: typeof stateDir === 'function' ? stateDir(safeEnv) : null,
+    defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
+  });
+  if (!act.active) return null;
+
+  const level = act.level;
   if (level !== 'full' && level !== 'paranoid') return null;
 
   const transcript = typeof safeInput.transcript_text === 'string'

@@ -5,6 +5,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+  assertNoAncestorSymlinks,
+  assertNotSymlinkIfExists,
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  parsePlainJsonObject,
+} = require('../lib/fs-safe');
 const { getHomeDir, resolveCrewConfigDir } = require('./ensemble');
 
 const VALID_TOOLING_MODES = new Set(['auto', 'enabled', 'disabled']);
@@ -13,8 +20,23 @@ const MAX_REGISTRY_BYTES = 512 * 1024;
 const MAX_PROMPT_BYTES = 65536;
 const CONTROL_CHAR_RE = /[\r\n\0]/;
 const SAFE_BINARY_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+const ALLOWED_WIN_PATHEXT = new Set(['.exe', '.cmd', '.bat']);
+const DEFAULT_WIN_PATHEXT = ['.exe', '.cmd', '.bat'];
 
-let toolingWriteNonce = 0;
+function resolveWindowsPathExts(pathext) {
+  if (typeof pathext !== 'string' || !pathext.trim()) {
+    return [...DEFAULT_WIN_PATHEXT];
+  }
+  const filtered = [];
+  for (const part of pathext.split(';')) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed) continue;
+    const ext = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+    if (!ALLOWED_WIN_PATHEXT.has(ext)) continue;
+    if (!filtered.includes(ext)) filtered.push(ext);
+  }
+  return filtered.length > 0 ? filtered : [...DEFAULT_WIN_PATHEXT];
+}
 
 function normalizeToolingMode(raw, flagName = 'tooling mode', opts = {}) {
   const allowEmpty = opts.allowEmpty !== false;
@@ -67,18 +89,6 @@ function validatePromptFilePath(candidate) {
   }
 }
 
-function assertNotSymlinkIfExists(targetPath, label) {
-  try {
-    const st = fs.lstatSync(targetPath);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to write through symlink (${label}): ${targetPath}`);
-    }
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return;
-    throw err;
-  }
-}
-
 function getStandaloneConfigPath(env = process.env) {
   const safeEnv = env || process.env;
   const base = safeEnv.XDG_CONFIG_HOME || path.join(getHomeDir(safeEnv), '.config');
@@ -87,13 +97,9 @@ function getStandaloneConfigPath(env = process.env) {
 
 function readJsonFileBoundedNoFollow(filePath, maxBytes) {
   try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > maxBytes) {
-      return null;
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed;
+    const raw = readRegularFileBounded(filePath, maxBytes, 'tooling JSON');
+    if (!raw || Buffer.byteLength(raw, 'utf8') <= 0) return null;
+    return parsePlainJsonObject(raw, 'tooling JSON');
   } catch {
     return null;
   }
@@ -218,6 +224,7 @@ function persistStandaloneToolingConfig(tooling, opts = {}) {
     };
   }
 
+  assertNoAncestorSymlinks(configFile, 'edgelord config.json');
   assertNotSymlinkIfExists(path.dirname(configDir), 'config base dir');
   assertNotSymlinkIfExists(configDir, 'edgelord config dir');
   assertNotSymlinkIfExists(configFile, 'edgelord config.json');
@@ -231,12 +238,7 @@ function persistStandaloneToolingConfig(tooling, opts = {}) {
   merged.tooling = normalized;
 
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const tmpFile = path.join(
-    configDir,
-    `.config.${process.pid}.${Date.now()}-${++toolingWriteNonce}.tmp`
-  );
-  fs.writeFileSync(tmpFile, JSON.stringify(merged, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpFile, configFile);
+  writeAtomicNoFollow(configFile, JSON.stringify(merged, null, 2) + '\n', 'edgelord config.json', 0o600);
 
   return {
     configFile,
@@ -252,10 +254,9 @@ function findExecutableOnPath(binaryName, env = process.env) {
   if (!rawPath) return null;
 
   const isWin = process.platform === 'win32';
-  const dirs = rawPath.split(path.delimiter).filter(Boolean);
-  const exts = isWin
-    ? (safeEnv.PATHEXT ? safeEnv.PATHEXT.split(';').filter(Boolean) : ['.exe', '.cmd', '.bat'])
-    : [''];
+  const pathSep = isWin ? ';' : ':';
+  const dirs = rawPath.split(pathSep).filter(Boolean);
+  const exts = isWin ? resolveWindowsPathExts(safeEnv.PATHEXT) : [''];
 
   for (const dir of dirs) {
     for (const ext of exts) {
@@ -405,7 +406,10 @@ function loadLazyToolingPrompt(kind, cwd = process.cwd(), env = process.env) {
     return { active: true, loaded: false, promptPath: null, content: null, reason: 'prompt_unavailable' };
   }
   try {
-    const content = fs.readFileSync(validatedPath, 'utf8');
+    const content = readRegularFileBounded(validatedPath, MAX_PROMPT_BYTES, 'tooling prompt');
+    if (!content) {
+      return { active: true, loaded: false, promptPath: null, content: null, reason: 'prompt_unavailable' };
+    }
     return { active: true, loaded: true, promptPath: validatedPath, content, reason: 'ok' };
   } catch {
     return { active: true, loaded: false, promptPath: null, content: null, reason: 'read_failed' };
@@ -448,6 +452,7 @@ module.exports = {
   readStandaloneToolingConfig,
   resolveInstallerToolingOptions,
   persistStandaloneToolingConfig,
+  resolveWindowsPathExts,
   findExecutableOnPath,
   probeToolingEnvironment,
   resolveRuntimeToolingPolicy,

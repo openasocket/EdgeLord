@@ -19,6 +19,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
+const {
+  assertNoAncestorSymlinks,
+  readRegularFileBoundedIfExists,
+  writeAtomicNoFollow,
+} = require('../lib/fs-safe');
+
+const MAX_ACTIVATION_STATE_BYTES = 256 * 1024;
 
 const VALID_LEVELS = new Set(['lite', 'full', 'paranoid']);
 
@@ -99,19 +106,20 @@ function crewSessionStateDir(env = process.env) {
 
 function atomicWriteJson(filePath, data) {
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const suffix = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`;
-    const tmp = `${filePath}.${suffix}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
+    const dir = path.dirname(path.resolve(filePath));
+    assertNoAncestorSymlinks(dir, 'activation state dir');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeAtomicNoFollow(filePath, JSON.stringify(data), 'activation state', 0o600);
   } catch { /* best-effort */ }
 }
 
 function readJsonSafe(filePath) {
   try {
-    if (!filePath || !fs.existsSync(filePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    if (!filePath) return null;
+    const raw = readRegularFileBoundedIfExists(filePath, MAX_ACTIVATION_STATE_BYTES, 'activation state');
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -487,8 +495,10 @@ function isHydrated(personaId, sessionId, stateDirPath) {
 function markHydrated(personaId, sessionId, stateDirPath) {
   if (!stateDirPath) return;
   try {
-    fs.mkdirSync(stateDirPath, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(hydrationMarker(stateDirPath, personaId, sessionId), '1', { mode: 0o600 });
+    const resolvedDir = path.resolve(stateDirPath);
+    assertNoAncestorSymlinks(resolvedDir, 'hydration state dir');
+    fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    writeAtomicNoFollow(hydrationMarker(resolvedDir, personaId, sessionId), '1', 'hydration marker', 0o600);
   } catch { /* best-effort */ }
 }
 
@@ -527,4 +537,6 @@ module.exports = {
   isHydrated,
   markHydrated,
   clearHydrated,
+  readJsonSafe,
+  atomicWriteJson,
 };

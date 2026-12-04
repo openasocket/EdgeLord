@@ -24,7 +24,7 @@ function readFileBuf(rel) {
   return fs.readFileSync(p(rel));
 }
 
-test('8-harness manifest parity and hook split', () => {
+test('9-harness manifest parity and hook split', () => {
   assert.strictEqual(fs.existsSync(p('hooks/hooks.json')), false);
   assert.strictEqual(fs.existsSync(p('hooks/claude-hooks.json')), true);
 
@@ -38,7 +38,16 @@ test('8-harness manifest parity and hook split', () => {
   const rootPlugin = readJson('plugin.json');
   assert.strictEqual(rootPlugin.version, pkg.version);
   assert.strictEqual(rootPlugin.skills, './skills');
-  assert.strictEqual(rootPlugin.agents, './agents');
+
+  const hasAgentsDir = fs.existsSync(p('agents')) && fs.statSync(p('agents')).isDirectory();
+  for (const manifestRel of ['plugin.json', '.cursor-plugin/plugin.json']) {
+    const manifest = readJson(manifestRel);
+    if (hasAgentsDir) {
+      assert.strictEqual(manifest.agents, './agents', `${manifestRel} must declare "agents": "./agents" when agents/ exists`);
+    } else {
+      assert.strictEqual(manifest.agents, undefined, `${manifestRel} must not declare dangling "agents" when agents/ is absent`);
+    }
+  }
 
   for (const manifest of ['plugin.json', '.github/plugin/plugin.json']) {
     assert.strictEqual('hooks' in readJson(manifest), false, `${manifest} must not have a hooks key`);
@@ -55,10 +64,12 @@ test('required SPEC.md repository layout exists', () => {
   for (const required of [
     'AGENTS.md',
     'README.md',
+    'INSTALL.md',
     'LICENSE',
     'SPEC.md',
     'CREW_PROTOCOL.md',
     'crew-persona.json',
+    '.github/workflows/ci.yml',
     '.crew/sparks.example.yaml',
     'package.json',
     'plugin.json',
@@ -116,6 +127,33 @@ test('required SPEC.md repository layout exists', () => {
   ]) {
     assert.strictEqual(fs.existsSync(p(required)), true, `${required} must exist`);
   }
+
+  const ciYaml = readText('.github/workflows/ci.yml');
+  assert.match(ciYaml, /contents:\s*read/, '.github/workflows/ci.yml must declare contents: read permission');
+
+  const pkg = readJson('package.json');
+  assert.ok(
+    Array.isArray(pkg.files) && pkg.files.length > 0 && pkg.files.every((entry) => typeof entry === 'string' && entry.trim().length > 0),
+    'package.json must define a non-empty string array "files" allowlist'
+  );
+  const disallowedInFiles = [
+    /\.png$/i,
+    /\.icns$/i,
+    /^assets(?:\/|$)/,
+    /^test(?:\/|$)/,
+    /^scripts\/build-assets\.py$/,
+    /^\.edgelord\.json$/,
+    /^\.maestro(?:\/|$)/,
+    /^\.crew\/flashmob(?:\/|$)/,
+  ];
+  for (const entry of pkg.files) {
+    for (const re of disallowedInFiles) {
+      assert.strictEqual(re.test(entry), false, `package.json files allowlist must exclude ${entry} (matched ${re})`);
+    }
+  }
+  for (const requiredFileEntry of ['INSTALL.md', 'README.md', 'plugin.json', 'crew-persona.json', 'lib/', 'hooks/', 'skills/', 'scripts/install-all.js']) {
+    assert.ok(pkg.files.includes(requiredFileEntry), `package.json files allowlist must include ${requiredFileEntry}`);
+  }
 });
 
 test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
@@ -164,7 +202,7 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
   }
 });
 
-test('shared pitch across all 8-harness manifests and zero local paths', () => {
+test('shared pitch across all 9-harness manifests and zero local paths', () => {
   assert.strictEqual(readJson('package.json').description, PITCH);
   assert.strictEqual(readJson('plugin.json').description, PITCH);
   assert.strictEqual(readJson('gemini-extension.json').description, PITCH);
@@ -173,6 +211,10 @@ test('shared pitch across all 8-harness manifests and zero local paths', () => {
   assert.strictEqual(claudeMp.description, PITCH);
   assert.strictEqual(claudeMp.plugins[0].description, PITCH);
   assert.strictEqual(readJson('.codex-plugin/plugin.json').description, PITCH);
+  assert.strictEqual(readJson('.cursor-plugin/plugin.json').description, PITCH);
+  const cursorMp = readJson('.cursor-plugin/marketplace.json');
+  assert.strictEqual(cursorMp.metadata.description, PITCH);
+  assert.strictEqual(cursorMp.plugins[0].description, PITCH);
   assert.strictEqual(readJson('.github/plugin/plugin.json').description, PITCH);
   assert.strictEqual(readJson('.grok-plugin/marketplace.json').plugins[0].description, PITCH);
 
@@ -203,6 +245,7 @@ test('shared pitch across all 8-harness manifests and zero local paths', () => {
   const trackedFiles = [
     'AGENTS.md',
     'README.md',
+    'INSTALL.md',
     'package.json',
     'plugin.json',
     'gemini-extension.json',
@@ -241,6 +284,7 @@ test('user-facing docs, skills, agents, and templates use proactive fault/failur
   const userFacingFiles = [
     'AGENTS.md',
     'README.md',
+    'INSTALL.md',
     'SPEC.md',
     'CREW_PROTOCOL.md',
     '.github/copilot-instructions.md',
@@ -303,6 +347,12 @@ test('crew-persona.json matches locked §4.5 self-describing schema and actual s
   assert.strictEqual(manifest.memoryNamespace, 'memory/agents/edgelord');
   assert.strictEqual(manifest.enclaveAware, true);
   assert.strictEqual(manifest.installerScript, 'scripts/install-all.js');
+  assert.deepStrictEqual(manifest.installerTargets, {
+    schemaVersion: 1,
+    flag: '--harness',
+    format: 'csv',
+    harnesses: ['claude', 'codex', 'copilot', 'grok', 'antigravity', 'gemini', 'pi', 'opencode', 'cursor'],
+  });
 
   const sparks = readText('.crew/sparks.example.yaml');
   assert.ok(sparks.includes('engine: crew-spark'));

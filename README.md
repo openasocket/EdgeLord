@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/red--team-Cross--Tenant%20IDOR%20%26%20Prompt--Injection%20Breakers-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="Cross-Tenant IDOR & Prompt-Injection Breakers">
   <img src="https://img.shields.io/badge/proof-Broken--or--Bulletproof%20%C2%B7%200%20Happy--Path%20Mocks-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="Broken-or-Bulletproof · 0 Happy-Path Mocks">
   <a href="https://www.itsavibe.ai"><img src="https://img.shields.io/badge/provenance-VIBES%20Audit%20%26%20Local%20Telemetry-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt="VIBES Audit & Local Telemetry"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.7%20%C2%B7%20MIT-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.7 MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.8%20%C2%B7%20MIT-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.8 MIT"></a>
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ The name **`EdgeLord`** is a deliberate double entendre:
 1. It is the authentic internet and tech-subculture archetype sibling to **`NeckBeard`** (`Ashy Larry / Lari`), **`Hipster`** (`Slick Sammy`), **`PropellerHead`** (`Decomp Danny / Dani`), and **`RainMaker`** (`Value Val`).
 2. **Ruckus Ronica / Ron** literally lives on the **edge**—attacking every **trust-boundary edge** (`[ext] ➔ [int]` in `.neckbeard.json`) and abusing every **edge case** until code either breaks with a deterministic reproducer or proves it fails closed.
 
-**EdgeLord** puts Ruckus Ronica inside your AI coding agent across all 8 major agent harnesses.
+**EdgeLord** puts Ruckus Ronica inside your AI coding agent across all 9 major agent harnesses.
 
 The full rules, framing questions, Hostile Escalation Ladder, and gates live in [`skills/edgelord/SKILL.md`](skills/edgelord/SKILL.md) and [`AGENTS.md`](AGENTS.md); both files contain the exact same core ruleset.
 
@@ -115,6 +115,7 @@ EdgeLord walks this five-rung attack ladder against every changed boundary using
 | `edgelord-chaos` | Branch 2 ([`skills/edgelord-chaos/SKILL.md`](skills/edgelord-chaos/SKILL.md)): Concurrency races, parallel double-submits, non-idempotent retry storms, partial-write crashes, and 2x–10x load-envelope spikes. |
 | `edgelord-redteam` | Branch 3 ([`skills/edgelord-redteam/SKILL.md`](skills/edgelord-redteam/SKILL.md)): Cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection. |
 | `edgelord-gain` | Local red-team telemetry report ([`skills/edgelord-gain/SKILL.md`](skills/edgelord-gain/SKILL.md)): vectors fired, open vs. resolved faults, boundary survival rate (`blockedByShield / vectorsFired`), `PreToolUse` guard blocks, and `.rainmaker-inbox.jsonl` pipeline impact. |
+| `edgelord-memory` | Unified 3-tier memory & enclave inspector ([`skills/edgelord-memory/SKILL.md`](skills/edgelord-memory/SKILL.md)): inspect, pin, unpin, edit, forget, and reset EdgeLord's `$CREW_CONFIG_DIR` memory buckets (`preferences`, `insights`, `learned-skills`, `dead-ends`) across commercial and regulated enclave scopes. |
 | `@edgelord` | Native active breaker subagent ([`agents/edgelord.md`](agents/edgelord.md)) invoked by any lead agent or Crew peer to attack changed boundaries and write hostile regression tests. |
 | `@edgelord-redteam` | Read-only adversarial auditor subagent ([`agents/edgelord-redteam.md`](agents/edgelord-redteam.md)) that audits diffs or repositories and emits `[EDGELORD-REPORT]` without modifying application source code. |
 
@@ -195,14 +196,15 @@ Reproducer command: node --test test/hooks.test.js
 
 | Host | What it loads |
 |---|---|
-| **Claude Code** | Full plugin: loads [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json), the five skills, [`agents/edgelord.md`](agents/edgelord.md), [`agents/edgelord-redteam.md`](agents/edgelord-redteam.md), and [`hooks/claude-hooks.json`](hooks/claude-hooks.json) (`SessionStart`, `SubagentStart`, `UserPromptSubmit`, and `PreToolUse` guard). |
-| **OpenAI Codex** | Full plugin: loads [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json), the five skills (`$edgelord`, `$edgelord-fuzz`, `$edgelord-chaos`, `$edgelord-redteam`, `$edgelord-gain`), and [`hooks/claude-hooks.json`](hooks/claude-hooks.json). |
-| **GitHub Copilot CLI** | Loads [`.github/plugin/plugin.json`](.github/plugin/plugin.json) (the five skills) and [`AGENTS.md`](AGENTS.md) / [`.github/copilot-instructions.md`](.github/copilot-instructions.md). |
+| **Claude Code** | Full plugin: loads [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json), the six skills, [`agents/edgelord.md`](agents/edgelord.md), [`agents/edgelord-redteam.md`](agents/edgelord-redteam.md), and [`hooks/claude-hooks.json`](hooks/claude-hooks.json) (`SessionStart`, `SubagentStart`, `UserPromptSubmit`, and `PreToolUse` guard). |
+| **OpenAI Codex** | Loads [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json) and the six skills (`$edgelord`, `$edgelord-fuzz`, `$edgelord-chaos`, `$edgelord-redteam`, `$edgelord-gain`, `$edgelord-memory`) without `hooks/claude-hooks.json`. |
+| **GitHub Copilot CLI** | Loads [`.github/plugin/plugin.json`](.github/plugin/plugin.json) (the six skills) and [`AGENTS.md`](AGENTS.md) / [`.github/copilot-instructions.md`](.github/copilot-instructions.md). |
 | **Copilot Editor & Antigravity IDE** | Read [`AGENTS.md`](AGENTS.md) from the repository root as always-on workspace instructions. |
-| **Antigravity CLI & Grok CLI** | Load the five skills via [`plugin.json`](plugin.json) and [`.grok-plugin/marketplace.json`](.grok-plugin/marketplace.json). |
+| **Antigravity CLI & Grok CLI** | Load the six skills via [`plugin.json`](plugin.json) and [`.grok-plugin/marketplace.json`](.grok-plugin/marketplace.json). |
 | **Pi (`pi`) & Oh My Pi (`omp`)** | Load [`pi-extension/index.js`](pi-extension/index.js) via `"pi"` in [`package.json`](package.json) for a live TUI status bar (`● 🧨 edgelord(ronica): FULL · 24 vec`), turn-by-turn rule/target injection, and `/edgelord`, `/ruckus`, `/ronnie` commands. |
-| **OpenCode & Kilo Code** | Load [`.opencode/plugins/edgelord.mjs`](.opencode/plugins/edgelord.mjs) to inject the ruleset, active persona, and priority `[ext] ➔ [int]` bridge targets every turn and register the five skills. |
+| **OpenCode & Kilo Code** | Load [`.opencode/plugins/edgelord.mjs`](.opencode/plugins/edgelord.mjs) to inject the ruleset, active persona, and priority `[ext] ➔ [int]` bridge targets every turn and register the six skills. |
 | **Gemini CLI** | Loads [`gemini-extension.json`](gemini-extension.json), setting `contextFileName` to [`AGENTS.md`](AGENTS.md) and discovering `skills/`. |
+| **Cursor** | Loads [`.cursor-plugin/plugin.json`](.cursor-plugin/plugin.json), [`rules/edgelord.mdc`](rules/edgelord.mdc), the six skills, [`agents/edgelord.md`](agents/edgelord.md), [`agents/edgelord-redteam.md`](agents/edgelord-redteam.md), and [`hooks/cursor-hooks.json`](hooks/cursor-hooks.json) (merged into `~/.cursor/hooks.json` via [`scripts/cursor-sync.js`](scripts/cursor-sync.js)). |
 
 ---
 
@@ -210,13 +212,20 @@ Reproducer command: node --test test/hooks.test.js
 
 **One-Command Cross-Platform Auto-Installer & Updater (Windows, macOS, Linux):**
 
-Run one command to automatically detect and install/update **every compatible AI coding agent harness** on your machine (`Claude Code`, `OpenAI Codex`, `GitHub Copilot CLI`, `Grok CLI`, `Antigravity CLI`, `Gemini CLI`, `Pi / Oh My Pi`, `OpenCode / Kilo Code`):
+Run one command to automatically detect and install/update **every compatible AI coding agent harness** on your machine (`Claude Code`, `OpenAI Codex`, `GitHub Copilot CLI`, `Grok CLI`, `Antigravity CLI`, `Gemini CLI`, `Pi / Oh My Pi`, `OpenCode / Kilo Code`, `Cursor`) and register EdgeLord in the **Crew Presence Registry** (`$CREW_CONFIG_DIR/registry/personas/edgelord.json` & `presence.jsonl`). See [`INSTALL.md`](INSTALL.md) for the complete flag reference and per-harness destination table.
 
 ```bash
 node scripts/install-all.js
 # or: npm run sync
 # preview detected harnesses without changes: node scripts/install-all.js --dry-run
+# target specific harness(es): node scripts/install-all.js --harness claude,cursor
 ```
+
+Key installer flags:
+- `--harness <id[,id...]>` / `--harnesses` — Sync only selected harness(es) (`claude`, `codex`, `copilot`, `grok`, `antigravity`, `gemini`, `pi`, `opencode`, `cursor`).
+- `--mirror-skills` — Opt-in standalone skill mirroring into `~/.claude/skills/`, `~/.codex/skills/`, and `~/.grok/skills/` (off by default to prevent duplicate skill entries; default runs prune stale standalone EdgeLord skills automatically).
+- `--antigravity-mode=<skills|agents>` — Choose 1x `skills` mode (default, `--antigravity-skills`) or 4x native `agents` rollback (`--antigravity-agents`).
+- `--pull` / `--no-pull` — Git fast-forward pull is opt-in (`--pull`, guarded to clean `main` with `origin`); `--no-pull` is the default.
 
 **Claude Code:**
 
@@ -255,6 +264,12 @@ agy plugin install https://github.com/openasocket/EdgeLord
 
 ```bash
 gemini extensions install https://github.com/openasocket/EdgeLord
+```
+
+**Cursor:**
+
+```bash
+node scripts/install-all.js --harness cursor
 ```
 
 ---

@@ -23,7 +23,12 @@ function readStdin(timeoutMs = 1000) {
     const finish = () => {
       if (done) return;
       done = true;
-      try { resolve(JSON.parse(raw.replace(/^\uFEFF/, '') || '{}')); } catch { resolve({}); }
+      try {
+        const parsed = JSON.parse(raw.replace(/^\uFEFF/, '') || '{}');
+        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      } catch {
+        resolve({});
+      }
     };
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {
@@ -80,16 +85,39 @@ function normalizeCursorPayload(event, cursorInput) {
 }
 
 function translateNativeOutput(event, rawStdout) {
+  const trimmed = typeof rawStdout === 'string' ? rawStdout.trim() : '';
   let parsed = null;
-  try {
-    parsed = rawStdout && rawStdout.trim() ? JSON.parse(rawStdout) : null;
-  } catch {
-    parsed = null;
+  let parseFailed = false;
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        parsed = null;
+        parseFailed = true;
+      }
+    } catch {
+      parsed = null;
+      parseFailed = true;
+    }
   }
-  const hso = parsed && parsed.hookSpecificOutput ? parsed.hookSpecificOutput : {};
+  const hso = parsed && parsed.hookSpecificOutput && typeof parsed.hookSpecificOutput === 'object'
+    ? parsed.hookSpecificOutput
+    : {};
   const ctx = typeof hso.additionalContext === 'string' ? hso.additionalContext : '';
 
   if (event === 'preToolUse') {
+    if (parseFailed) {
+      const reason = 'Blocked by edgelord PreToolUse guard (malformed guard response).';
+      return {
+        exitCode: 2,
+        output: {
+          permission: 'deny',
+          agentMessage: reason,
+          userMessage: reason,
+          additional_context: reason,
+        },
+      };
+    }
     if (hso.permissionDecision === 'deny') {
       const reason = hso.permissionDecisionReason || 'Blocked by edgelord PreToolUse guard.';
       return {
@@ -143,6 +171,22 @@ function runCursorEvent(event, cursorInput, env = process.env) {
     });
   } catch (err) {
     stdout = err && err.stdout ? String(err.stdout) : '';
+    if (event === 'preToolUse') {
+      const translated = stdout.trim() ? translateNativeOutput(event, stdout) : null;
+      if (translated && translated.output && translated.output.permission === 'deny') {
+        return translated;
+      }
+      const reason = 'Blocked by edgelord PreToolUse guard (fail-closed on guard execution error).';
+      return {
+        exitCode: 2,
+        output: {
+          permission: 'deny',
+          agentMessage: reason,
+          userMessage: reason,
+          additional_context: reason,
+        },
+      };
+    }
   }
   return translateNativeOutput(event, stdout);
 }
