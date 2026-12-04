@@ -7,8 +7,19 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
+const {
+  assertNoAncestorSymlinks,
+  readRegularFileBoundedIfExists,
+  writeAtomicNoFollow,
+  appendFileNoFollow,
+} = require('../lib/fs-safe');
 const { normalizePersona, personaDisplayName, DEFAULT_PERSONA, configBase } = require('./lib');
 const { CREW_PIPELINE_ORDER, CREW_STORE_FILES } = require('./ensemble');
+
+const MAX_STORE_JSON_BYTES = 1024 * 1024;
+const MAX_JSONL_BYTES = 4 * 1024 * 1024;
+const MAX_INBOX_RECORD_BYTES = 4096;
+const MAX_FALLBACK_SCAN_BYTES = 32768;
 
 const CREW_PEER_FILES = Object.freeze(
   CREW_PIPELINE_ORDER.reduce((acc, id) => {
@@ -453,12 +464,35 @@ function findSensitiveViolation(rawInput, parsedObj = null) {
   return null;
 }
 
-let atomicWriteNonce = 0;
-
 function writeAtomicSync(targetFile, content, options) {
-  const tmpFile = `${targetFile}.${process.pid}.${Date.now()}-${++atomicWriteNonce}.tmp`;
-  fs.writeFileSync(tmpFile, content, options);
-  fs.renameSync(tmpFile, targetFile);
+  const mode = options && typeof options === 'object' && typeof options.mode === 'number'
+    ? options.mode
+    : 0o644;
+  writeAtomicNoFollow(targetFile, content, 'edgelord file', mode);
+}
+
+function readFileHeadNoFollow(filePath, maxBytes = MAX_FALLBACK_SCAN_BYTES) {
+  let fd = null;
+  try {
+    const resolved = path.resolve(filePath);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(resolved, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return '';
+    const toRead = Math.min(st.size, maxBytes);
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fs.readSync(fd, buf, offset, toRead - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset).toString('utf8');
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
 
 function sanitizeText(str, maxLen = 160) {
@@ -539,7 +573,8 @@ function sanitizeCampaignItem(item, idx = 0) {
 }
 
 function sanitizeEdgelordConfig(cfg = {}) {
-  const rawCampaigns = Array.isArray(cfg.campaigns) ? cfg.campaigns : [];
+  const safeCfg = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? cfg : {};
+  const rawCampaigns = Array.isArray(safeCfg.campaigns) ? safeCfg.campaigns : [];
   const campaigns = [];
   for (let i = 0; i < rawCampaigns.length && campaigns.length < 64; i++) {
     const clean = sanitizeCampaignItem(rawCampaigns[i], i);
@@ -551,19 +586,19 @@ function sanitizeEdgelordConfig(cfg = {}) {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
   };
-  const openFaults = cfg.openFaults !== undefined
-    ? toInt(cfg.openFaults, faultCount)
-    : (cfg.openBreaches !== undefined ? toInt(cfg.openBreaches, faultCount) : faultCount);
+  const openFaults = safeCfg.openFaults !== undefined
+    ? toInt(safeCfg.openFaults, faultCount)
+    : (safeCfg.openBreaches !== undefined ? toInt(safeCfg.openBreaches, faultCount) : faultCount);
   const out = {
-    shared: cfg.shared !== false,
-    persona: normalizePersona(cfg.persona) || DEFAULT_PERSONA,
-    vectorsFired: Math.max(campaigns.length, toInt(cfg.vectorsFired, campaigns.length)),
+    shared: safeCfg.shared !== false,
+    persona: normalizePersona(safeCfg.persona) || DEFAULT_PERSONA,
+    vectorsFired: Math.max(campaigns.length, toInt(safeCfg.vectorsFired, campaigns.length)),
     openFaults,
     openBreaches: openFaults,
-    blockedByShield: Math.max(blockedCount, toInt(cfg.blockedByShield, blockedCount)),
+    blockedByShield: Math.max(blockedCount, toInt(safeCfg.blockedByShield, blockedCount)),
   };
-  if (cfg.activeTarget) {
-    const cleanTarget = sanitizeBoundaryTarget(String(cfg.activeTarget)) || sanitizeText(String(cfg.activeTarget), 80);
+  if (safeCfg.activeTarget) {
+    const cleanTarget = sanitizeBoundaryTarget(String(safeCfg.activeTarget)) || sanitizeText(String(safeCfg.activeTarget), 80);
     if (cleanTarget) out.activeTarget = cleanTarget;
   }
   out.campaigns = campaigns;
@@ -633,10 +668,12 @@ function setGitExclude(root, excluded) {
     const excludeFile = path.join(root, '.git', 'info', 'exclude');
     if (!fs.existsSync(path.dirname(excludeFile))) return;
     let current = '';
-    try { current = fs.readFileSync(excludeFile, 'utf8'); } catch { /* empty */ }
+    try {
+      current = readRegularFileBoundedIfExists(excludeFile, 256 * 1024, '.git/info/exclude', root) || '';
+    } catch { /* empty */ }
     const lines = current.split('\n').filter((l) => l.trim() !== '.edgelord.json');
     if (excluded) lines.push('.edgelord.json');
-    fs.writeFileSync(excludeFile, lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n');
+    writeAtomicNoFollow(excludeFile, lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n', '.git/info/exclude', 0o644, root);
   } catch { /* best-effort */ }
 }
 
@@ -644,14 +681,22 @@ function readEdgelordConfig(root = process.cwd(), env = process.env) {
   const localFile = localProjectFile(root, env);
   const sharedFile = sharedProjectFile(root);
   try {
-    if (fs.existsSync(localFile)) {
-      const localCfg = sanitizeEdgelordConfig(JSON.parse(fs.readFileSync(localFile, 'utf8')));
-      if (localCfg.shared === false) return localCfg;
+    const rawLocal = readRegularFileBoundedIfExists(localFile, MAX_STORE_JSON_BYTES, 'local edgelord config');
+    if (rawLocal !== null) {
+      const parsed = JSON.parse(rawLocal);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const localCfg = sanitizeEdgelordConfig(parsed);
+        if (localCfg.shared === false) return localCfg;
+      }
     }
   } catch { /* fall through */ }
   try {
-    if (fs.existsSync(sharedFile)) {
-      return sanitizeEdgelordConfig(JSON.parse(fs.readFileSync(sharedFile, 'utf8')));
+    const rawShared = readRegularFileBoundedIfExists(sharedFile, MAX_STORE_JSON_BYTES, '.edgelord.json', root);
+    if (rawShared !== null) {
+      const parsed = JSON.parse(rawShared);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return sanitizeEdgelordConfig(parsed);
+      }
     }
   } catch { /* fall through */ }
   return null;
@@ -769,9 +814,7 @@ function scanFallbackBridgeTargets(root = process.cwd()) {
     const abs = path.join(root, rel);
     let content = '';
     try {
-      const st = fs.lstatSync(abs);
-      if (!st.isFile() || st.isSymbolicLink()) continue;
-      content = fs.readFileSync(abs, 'utf8').slice(0, 32768);
+      content = readFileHeadNoFollow(abs, MAX_FALLBACK_SCAN_BYTES);
     } catch {
       continue;
     }
@@ -819,51 +862,54 @@ function selectBridgeTargets(root = process.cwd()) {
     internalSinks: [],
     flows: [],
   };
-  if (fs.existsSync(nbPath)) {
-    try {
-      const nb = JSON.parse(fs.readFileSync(nbPath, 'utf8'));
-      if (nb && typeof nb.load === 'string') result.load = sanitizeText(nb.load, 120);
-      const ext = (nb && nb.boundaries && nb.boundaries.external) || {};
-      const int = (nb && nb.boundaries && nb.boundaries.internal) || {};
+  try {
+    const rawNb = readRegularFileBoundedIfExists(nbPath, MAX_STORE_JSON_BYTES, '.neckbeard.json', root);
+    if (rawNb !== null) {
+      const nb = JSON.parse(rawNb);
+      if (nb && typeof nb === 'object' && !Array.isArray(nb)) {
+        if (typeof nb.load === 'string') result.load = sanitizeText(nb.load, 120);
+        const ext = (nb.boundaries && nb.boundaries.external) || {};
+        const int = (nb.boundaries && nb.boundaries.internal) || {};
 
-      const extFiles = new Map();
-      for (const group of ['ingress', 'egress', 'supply']) {
-        for (const entry of ext[group] || []) {
-          const clean = sanitizeBoundaryTarget(entry);
-          if (!clean) continue;
-          if (group === 'ingress' && !result.ingress.includes(clean)) result.ingress.push(clean);
-          const [file, sinks] = clean.split('->');
-          if (!extFiles.has(file)) extFiles.set(file, new Set());
-          for (const s of (sinks || '').split(',').filter(Boolean)) extFiles.get(file).add(s);
+        const extFiles = new Map();
+        for (const group of ['ingress', 'egress', 'supply']) {
+          for (const entry of ext[group] || []) {
+            const clean = sanitizeBoundaryTarget(entry);
+            if (!clean) continue;
+            if (group === 'ingress' && !result.ingress.includes(clean)) result.ingress.push(clean);
+            const [file, sinks] = clean.split('->');
+            if (!extFiles.has(file)) extFiles.set(file, new Set());
+            for (const s of (sinks || '').split(',').filter(Boolean)) extFiles.get(file).add(s);
+          }
+        }
+
+        const intFiles = new Map();
+        for (const group of ['auth', 'data', 'exec', 'ai']) {
+          for (const entry of int[group] || []) {
+            const clean = sanitizeBoundaryTarget(entry);
+            if (!clean) continue;
+            if (!result.internalSinks.includes(clean)) result.internalSinks.push(clean);
+            const [file, sinks] = clean.split('->');
+            if (!intFiles.has(file)) intFiles.set(file, new Set());
+            for (const s of (sinks || '').split(',').filter(Boolean)) intFiles.get(file).add(s);
+          }
+        }
+
+        // Any file present in both external and internal boundaries is a high-priority [ext] -> [int] bridge.
+        for (const [file, extSinks] of extFiles.entries()) {
+          if (intFiles.has(file)) {
+            const intSinks = intFiles.get(file);
+            const combined = [...new Set([...extSinks, ...intSinks])].join(',');
+            result.bridges.push(`${file}->${combined}`);
+          }
+        }
+
+        if (nb.architecture && Array.isArray(nb.architecture.flows)) {
+          result.flows = nb.architecture.flows.map((f) => sanitizeText(String(f), 64)).filter(Boolean).slice(0, 12);
         }
       }
-
-      const intFiles = new Map();
-      for (const group of ['auth', 'data', 'exec', 'ai']) {
-        for (const entry of int[group] || []) {
-          const clean = sanitizeBoundaryTarget(entry);
-          if (!clean) continue;
-          if (!result.internalSinks.includes(clean)) result.internalSinks.push(clean);
-          const [file, sinks] = clean.split('->');
-          if (!intFiles.has(file)) intFiles.set(file, new Set());
-          for (const s of (sinks || '').split(',').filter(Boolean)) intFiles.get(file).add(s);
-        }
-      }
-
-      // Any file present in both external and internal boundaries is a high-priority [ext] -> [int] bridge.
-      for (const [file, extSinks] of extFiles.entries()) {
-        if (intFiles.has(file)) {
-          const intSinks = intFiles.get(file);
-          const combined = [...new Set([...extSinks, ...intSinks])].join(',');
-          result.bridges.push(`${file}->${combined}`);
-        }
-      }
-
-      if (nb && nb.architecture && Array.isArray(nb.architecture.flows)) {
-        result.flows = nb.architecture.flows.map((f) => sanitizeText(String(f), 64)).filter(Boolean).slice(0, 12);
-      }
-    } catch { /* ignore malformed .neckbeard.json */ }
-  }
+    }
+  } catch { /* ignore malformed .neckbeard.json */ }
 
   if (result.bridges.length === 0 && result.ingress.length === 0 && result.internalSinks.length === 0) {
     const fallback = scanFallbackBridgeTargets(root);
@@ -944,7 +990,11 @@ function appendRainmakerInboxFault(root = process.cwd(), fault = {}) {
     record.hardBlock = true;
   }
   const fp = path.join(root, RAINMAKER_INBOX_FILE);
-  fs.appendFileSync(fp, JSON.stringify(record) + '\n', 'utf8');
+  const line = JSON.stringify(record).replace(/[\r\n]/g, '') + '\n';
+  if (Buffer.byteLength(line, 'utf8') >= MAX_INBOX_RECORD_BYTES) {
+    throw new Error(`RainMaker inbox record exceeds ${MAX_INBOX_RECORD_BYTES - 1}-byte limit`);
+  }
+  appendFileNoFollow(fp, line, RAINMAKER_INBOX_FILE, 0o644, root);
   return record;
 }
 const appendRainmakerInboxBreach = appendRainmakerInboxFault;
@@ -1202,10 +1252,11 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
     );
 
     const inboxPath = path.join(root, RAINMAKER_INBOX_FILE);
-    if (fs.existsSync(inboxPath)) {
-      try {
+    try {
+      const rawInbox = readRegularFileBoundedIfExists(inboxPath, MAX_JSONL_BYTES, RAINMAKER_INBOX_FILE, root);
+      if (rawInbox !== null) {
         const expectedInboxIds = new Set(resolvedIds.flatMap((id) => [id.toLowerCase(), `el-${id.toLowerCase()}`]));
-        const rawLines = fs.readFileSync(inboxPath, 'utf8').split('\n');
+        const rawLines = rawInbox.split('\n');
         const updatedLines = [];
         for (const line of rawLines) {
           const trimmed = line.trim();
@@ -1229,8 +1280,8 @@ function verifyCampaigns(root = process.cwd(), env = process.env) {
         if (inboxResolved > 0) {
           writeAtomicSync(inboxPath, updatedLines.join('\n') + '\n', 'utf8');
         }
-      } catch { /* best-effort inbox resolution */ }
-    }
+      }
+    } catch { /* best-effort inbox resolution */ }
   }
 
   return {
@@ -1254,29 +1305,31 @@ function readCrewPeerStores(root = process.cwd()) {
   const peers = {};
   for (const [key, relFile] of Object.entries(CREW_PEER_FILES)) {
     const fp = path.join(root, relFile);
-    if (!fs.existsSync(fp)) continue;
     try {
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const raw = readRegularFileBoundedIfExists(fp, MAX_STORE_JSON_BYTES, relFile, root);
+      if (raw === null) continue;
+      const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) peers[key] = parsed;
     } catch { /* ignore malformed peer store */ }
   }
   const inboxPath = path.join(root, RAINMAKER_INBOX_FILE);
   let inboxPending = 0;
   let edgelordInboxCount = 0;
-  if (fs.existsSync(inboxPath)) {
-    try {
-      const raw = fs.readFileSync(inboxPath, 'utf8');
+  try {
+    const raw = readRegularFileBoundedIfExists(inboxPath, MAX_JSONL_BYTES, RAINMAKER_INBOX_FILE, root);
+    if (raw !== null) {
       for (const line of raw.split('\n')) {
         const t = line.trim();
         if (!t.startsWith('{')) continue;
         try {
           const item = JSON.parse(t);
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
           if (!item.status || item.status === 'pending' || item.status === 'proposed') inboxPending++;
           if (item.from === 'edgelord') edgelordInboxCount++;
         } catch {}
       }
-    } catch {}
-  }
+    }
+  } catch {}
   return { peers, inboxPending, edgelordInboxCount };
 }
 
@@ -1391,9 +1444,10 @@ function readVibesHotspots(root = process.cwd()) {
   };
 
   const annotationsPath = path.join(root, '.ai-audit', 'annotations.jsonl');
-  if (fs.existsSync(annotationsPath)) {
-    try {
-      const lines = fs.readFileSync(annotationsPath, 'utf8').split('\n');
+  try {
+    const rawAnn = readRegularFileBoundedIfExists(annotationsPath, MAX_JSONL_BYTES, 'annotations.jsonl', root);
+    if (rawAnn !== null) {
+      const lines = rawAnn.split('\n');
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed.startsWith('{')) continue;
@@ -1424,24 +1478,26 @@ function readVibesHotspots(root = process.cwd()) {
           }
         }
       }
-    } catch { /* ignore unreadable annotations.jsonl */ }
-  }
+    }
+  } catch { /* ignore unreadable annotations.jsonl */ }
 
   const incidentsDir = path.join(root, '.ai-audit', 'incidents');
   if (fs.existsSync(incidentsDir)) {
     try {
+      assertNoAncestorSymlinks(incidentsDir, '.ai-audit/incidents', root);
       const entries = fs.readdirSync(incidentsDir, { withFileTypes: true });
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of entries) {
-        if (ent.name.startsWith('.')) continue;
+        if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
         if (ent.isDirectory()) {
           const incFile = path.join(incidentsDir, ent.name, 'incident.json');
           let active = true;
           let incId = ent.name;
-          if (fs.existsSync(incFile)) {
-            try {
-              const incObj = JSON.parse(fs.readFileSync(incFile, 'utf8'));
-              if (incObj && typeof incObj === 'object') {
+          try {
+            const rawInc = readRegularFileBoundedIfExists(incFile, MAX_STORE_JSON_BYTES, 'incident.json', root);
+            if (rawInc !== null) {
+              const incObj = JSON.parse(rawInc);
+              if (incObj && typeof incObj === 'object' && !Array.isArray(incObj)) {
                 const status = String(incObj.status || '').trim().toLowerCase();
                 if (status === 'resolved' || status === 'closed') active = false;
                 if (incObj.id) incId = String(incObj.id);
@@ -1451,8 +1507,8 @@ function readVibesHotspots(root = process.cwd()) {
                   for (const f of incObj.files) addHotspot(f);
                 }
               }
-            } catch { /* keep folder name */ }
-          }
+            }
+          } catch { /* keep folder name */ }
           if (active) {
             const cleanId = sanitizeText(incId, 40);
             if (cleanId && !incidents.includes(cleanId)) incidents.push(cleanId);
@@ -1462,13 +1518,16 @@ function readVibesHotspots(root = process.cwd()) {
           let active = true;
           let incId = ent.name.replace(/\.json$/i, '');
           try {
-            const incObj = JSON.parse(fs.readFileSync(incFile, 'utf8'));
-            if (incObj && typeof incObj === 'object') {
-              const status = String(incObj.status || '').trim().toLowerCase();
-              if (status === 'resolved' || status === 'closed') active = false;
-              if (incObj.id) incId = String(incObj.id);
-              const incTarget = incObj.file || incObj.file_path || incObj.filePath || incObj.path || incObj.boundary;
-              if (active && incTarget) addHotspot(incTarget);
+            const rawInc = readRegularFileBoundedIfExists(incFile, MAX_STORE_JSON_BYTES, 'incident.json', root);
+            if (rawInc !== null) {
+              const incObj = JSON.parse(rawInc);
+              if (incObj && typeof incObj === 'object' && !Array.isArray(incObj)) {
+                const status = String(incObj.status || '').trim().toLowerCase();
+                if (status === 'resolved' || status === 'closed') active = false;
+                if (incObj.id) incId = String(incObj.id);
+                const incTarget = incObj.file || incObj.file_path || incObj.filePath || incObj.path || incObj.boundary;
+                if (active && incTarget) addHotspot(incTarget);
+              }
             }
           } catch { /* use filename stem */ }
           if (active) {
@@ -1492,8 +1551,9 @@ function syncTelemetryWorkspace(root = process.cwd(), env = process.env, cfgOver
 
   let existing = { workspaces: {} };
   try {
-    if (fs.existsSync(metaFile)) {
-      const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    const rawMeta = readRegularFileBoundedIfExists(metaFile, MAX_STORE_JSON_BYTES, 'workspaces-meta.json');
+    if (rawMeta !== null) {
+      const parsed = JSON.parse(rawMeta);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         existing = parsed;
         if (!existing.workspaces || typeof existing.workspaces !== 'object' || Array.isArray(existing.workspaces)) {

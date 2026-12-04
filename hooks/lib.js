@@ -8,6 +8,12 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const {
+  assertNoAncestorSymlinks,
+  readRegularFileBoundedIfExists,
+  writeAtomicNoFollow,
+  parsePlainJsonObject,
+} = require('../lib/fs-safe');
+const {
   CORE_PERSONA_PRIORITIES,
   OFFICIAL_CORE_IDS,
   CREW_PIPELINE_ORDER,
@@ -74,20 +80,35 @@ function truncateToTokenBudget(text, maxTokens) {
   return s.slice(0, maxChars - 3).trimEnd() + '...';
 }
 
-let atomicFileNonce = 0;
+const MAX_CONFIG_JSON_BYTES = 256 * 1024;
+const MAX_STATE_FILE_BYTES = 256 * 1024;
+const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
 
 function atomicWriteFile(targetFile, content, options = { mode: 0o600 }) {
-  fs.mkdirSync(path.dirname(targetFile), { recursive: true, mode: 0o700 });
-  const tmpFile = `${targetFile}.${process.pid}.${Date.now()}-${++atomicFileNonce}.tmp`;
-  fs.writeFileSync(tmpFile, content, options);
-  fs.renameSync(tmpFile, targetFile);
+  const mode = options && typeof options === 'object' && typeof options.mode === 'number'
+    ? options.mode
+    : 0o600;
+  const dir = path.dirname(path.resolve(targetFile));
+  assertNoAncestorSymlinks(dir, 'edgelord state dir');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeAtomicNoFollow(targetFile, content, 'edgelord state file', mode);
 }
 
 function defaultLevel(env = process.env) {
   const fromEnv = normalizeLevel(env.EDGELORD_LEVEL);
   if (fromEnv) return fromEnv;
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(configBase(env), 'edgelord', 'config.json'), 'utf8'));
+    const raw = readRegularFileBoundedIfExists(
+      path.join(configBase(env), 'edgelord', 'config.json'),
+      MAX_CONFIG_JSON_BYTES,
+      'edgelord config.json'
+    );
+    if (raw === null) return DEFAULT_LEVEL;
+    const cfg = parsePlainJsonObject(raw, 'edgelord config.json');
     return normalizeLevel(cfg.defaultLevel) || DEFAULT_LEVEL;
   } catch {
     return DEFAULT_LEVEL;
@@ -98,7 +119,13 @@ function defaultPersona(env = process.env) {
   const fromEnv = normalizePersona(env.EDGELORD_PERSONA);
   if (fromEnv) return fromEnv;
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(configBase(env), 'edgelord', 'config.json'), 'utf8'));
+    const raw = readRegularFileBoundedIfExists(
+      path.join(configBase(env), 'edgelord', 'config.json'),
+      MAX_CONFIG_JSON_BYTES,
+      'edgelord config.json'
+    );
+    if (raw === null) return DEFAULT_PERSONA;
+    const cfg = parsePlainJsonObject(raw, 'edgelord config.json');
     return normalizePersona(cfg.defaultPersona) || DEFAULT_PERSONA;
   } catch {
     return DEFAULT_PERSONA;
@@ -120,7 +147,8 @@ function readLevel(sessionId, env = process.env) {
   const file = statePath(sessionId, env);
   if (file) {
     try {
-      const v = normalizeLevel(fs.readFileSync(file, 'utf8'));
+      const raw = readRegularFileBoundedIfExists(file, 4096, 'edgelord level state');
+      const v = raw !== null ? normalizeLevel(raw) : null;
       if (v) return v;
     } catch { /* no state yet */ }
   }
@@ -130,46 +158,66 @@ function readLevel(sessionId, env = process.env) {
 function writeLevel(sessionId, level, env = process.env) {
   const file = statePath(sessionId, env);
   if (file) {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, level, { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    atomicWriteFile(file, level, { mode: 0o600 });
   }
   try {
     const dir = stateDir(env);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(dir, '.edgelord-active'), level, { mode: 0o600 });
+    atomicWriteFile(path.join(dir, '.edgelord-active'), level, { mode: 0o600 });
   } catch { /* best-effort */ }
 }
-
-let guardAtomicNonce = 0;
 
 function guardStatsPath(env = process.env) {
   return path.join(stateDir(env), 'guard-stats.json');
 }
 
+function normalizeGuardStatsShape(parsed) {
+  if (!isPlainObject(parsed)) {
+    return { total: 0, sessions: {}, projects: {} };
+  }
+  const sessions = isPlainObject(parsed.sessions) ? { ...parsed.sessions } : {};
+  const projects = isPlainObject(parsed.projects) ? { ...parsed.projects } : {};
+  return {
+    total: Number(parsed.total) || 0,
+    sessions,
+    projects,
+  };
+}
+
 function recordGuardBlock(sessionId, kind, cwd = process.cwd(), env = process.env) {
   try {
     const file = guardStatsPath(env);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     let data = { total: 0, sessions: {}, projects: {} };
-    try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* fresh */ }
+    try {
+      const raw = readRegularFileBoundedIfExists(file, MAX_STATE_FILE_BYTES, 'guard-stats.json');
+      if (raw !== null) {
+        data = normalizeGuardStatsShape(parsePlainJsonObject(raw, 'guard-stats.json'));
+      }
+    } catch { /* fresh */ }
     data.total = (Number(data.total) || 0) + 1;
-    const sid = String(sessionId || 'default');
-    const proj = path.basename(path.resolve(cwd || process.cwd())) || 'default';
+    const rawSid = String(sessionId || 'default');
+    const sid = BLOCKED_KEYS.has(rawSid) ? 'default' : rawSid;
+    const rawProj = path.basename(path.resolve(cwd || process.cwd())) || 'default';
+    const proj = BLOCKED_KEYS.has(rawProj) ? 'default' : rawProj;
+    const rawKind = String(kind || 'unknown');
+    const safeKind = BLOCKED_KEYS.has(rawKind) ? 'unknown' : rawKind;
     data.sessions[sid] = (Number(data.sessions[sid]) || 0) + 1;
-    if (!data.projects[proj]) data.projects[proj] = { blocks: 0, byKind: {} };
+    if (!isPlainObject(data.projects[proj])) {
+      data.projects[proj] = { blocks: 0, byKind: {} };
+    }
+    if (!isPlainObject(data.projects[proj].byKind)) {
+      data.projects[proj].byKind = {};
+    }
     data.projects[proj].blocks = (Number(data.projects[proj].blocks) || 0) + 1;
-    data.projects[proj].byKind[kind] = (Number(data.projects[proj].byKind[kind]) || 0) + 1;
-    const tmpFile = `${file}.${process.pid}.${Date.now()}-${++guardAtomicNonce}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(data), { mode: 0o600 });
-    fs.renameSync(tmpFile, file);
+    data.projects[proj].byKind[safeKind] = (Number(data.projects[proj].byKind[safeKind]) || 0) + 1;
+    atomicWriteFile(file, JSON.stringify(data), { mode: 0o600 });
   } catch { /* best-effort */ }
 }
 
 function readGuardStats(env = process.env) {
   try {
-    return JSON.parse(fs.readFileSync(guardStatsPath(env), 'utf8'));
+    const raw = readRegularFileBoundedIfExists(guardStatsPath(env), MAX_STATE_FILE_BYTES, 'guard-stats.json');
+    if (raw === null) return { total: 0, sessions: {}, projects: {} };
+    return normalizeGuardStatsShape(parsePlainJsonObject(raw, 'guard-stats.json'));
   } catch {
     return { total: 0, sessions: {}, projects: {} };
   }
@@ -184,7 +232,12 @@ function readInput(timeoutMs = 1000) {
     const finish = () => {
       if (done) return;
       done = true;
-      try { resolve(JSON.parse(raw.replace(/^\uFEFF/, '') || '{}')); } catch { resolve({}); }
+      try {
+        const parsed = JSON.parse(raw.replace(/^\uFEFF/, '') || '{}');
+        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      } catch {
+        resolve({});
+      }
     };
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (c) => {
@@ -209,13 +262,17 @@ function emitDeny(reason) {
 }
 
 const SKILL = path.join(__dirname, '..', 'skills', 'edgelord', 'SKILL.md');
+const SKILL_FALLBACK = 'If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.';
 
 function rules(level, persona = DEFAULT_PERSONA) {
-  let body;
+  let body = SKILL_FALLBACK;
   try {
-    body = fs.readFileSync(SKILL, 'utf8').replace(/^---[\s\S]*?---\s*/, '');
+    const raw = readRegularFileBoundedIfExists(SKILL, 256 * 1024, 'SKILL.md', path.join(__dirname, '..'));
+    if (raw !== null) {
+      body = raw.replace(/^---[\s\S]*?---\s*/, '');
+    }
   } catch {
-    body = 'If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.';
+    body = SKILL_FALLBACK;
   }
   const display = personaDisplayName(persona);
   return `EDGELORD MODE ACTIVE (${display}), level: ${level}. Switch: /edgelord|/ruckus|/ronnie [lite|full|paranoid|off].\n\n${body.trim()}`;

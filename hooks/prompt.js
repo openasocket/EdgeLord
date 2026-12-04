@@ -217,15 +217,20 @@ function _handleActivatedPrompt(input, env = process.env) {
   const crewCmd = _act.parseCrewCommand(promptText);
   if (crewCmd) {
     if (crewCmd.crewAction === 'on') {
-      _act.writeCrewSessionState(sessionId, { enabled: true, level: crewCmd.level || defLvl }, safeEnv);
+      const nextLvl = crewCmd.level || defLvl;
+      _act.writeCrewSessionState(sessionId, { enabled: true, level: nextLvl }, safeEnv);
       _act.writePersonaSessionState('edgelord', sessionId, { enabled: null, oneShot: false, oneShotLevel: null }, safeEnv, sDir);
       _act.clearHydrated('edgelord', sessionId, sDir);
-      return isLeader ? _act.formatCrewRosterBanner(ensembleInfo, crewCmd.level || defLvl) : '';
+      try { clearPersonaHydrated('edgelord', sessionId, sDir); } catch { /* best-effort */ }
+      try { writeLevel(sessionId, nextLvl, safeEnv); } catch { /* best-effort */ }
+      return isLeader ? _act.formatCrewRosterBanner(ensembleInfo, nextLvl) : '';
     }
     if (crewCmd.crewAction === 'off') {
       _act.writeCrewSessionState(sessionId, { enabled: false }, safeEnv);
-      _act.writePersonaSessionState('edgelord', sessionId, { enabled: false, level: 'off', oneShot: false }, safeEnv, sDir);
+      _act.writePersonaSessionState('edgelord', sessionId, { enabled: false, level: 'off', oneShot: false, oneShotLevel: null }, safeEnv, sDir);
       _act.clearHydrated('edgelord', sessionId, sDir);
+      try { clearPersonaHydrated('edgelord', sessionId, sDir); } catch { /* best-effort */ }
+      try { writeLevel(sessionId, 'off', safeEnv); } catch { /* best-effort */ }
       return isLeader
         ? 'CREW MODE OFF for this session. All personas returned to standby (use /<persona> <prompt> for one-shot tasks, /<persona> on to enable one persona, or /crew on to re-enable Crew). Confirm in one short line.'
         : '';
@@ -273,8 +278,16 @@ function _handleActivatedPrompt(input, env = process.env) {
     return _act.formatPersonaStatusLine('EdgeLord', 'edgelord', actBefore);
   }
 
-  // 5. Known subcommands (map, load, memory, triage, verify, persona, share, etc.)
+  // 5. Known subcommands (map, load, memory, triage, verify, persona, share, branch, etc.)
   if (typeof cmd === 'object' && cmd.action) {
+    if (
+      cmd.action === 'branch' ||
+      cmd.action === 'memory' ||
+      _act.isPersonaBranchSlash('edgelord', ['ruckus', 'ronnie', 'ronica', 'ron'], promptText)
+    ) {
+      const oneLevel = actBefore.active ? actBefore.level : defLvl;
+      _act.writePersonaSessionState('edgelord', sessionId, { oneShot: true, oneShotLevel: oneLevel }, safeEnv, sDir);
+    }
     return null; // delegate to native main() subcommand handler
   }
 

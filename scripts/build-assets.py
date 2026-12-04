@@ -13,42 +13,118 @@ Matches NeckBeard's exact specifications:
   - seal.svg (380x182, viewBox 0 0 660 316) & seal.png (660x316)
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import io
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
+
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+except ImportError:
+    Image = ImageDraw = ImageFilter = ImageFont = ImageOps = None
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "assets"
 LOGO_W, LOGO_H = 677, 845
+XML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+
+
+def _require_pillow() -> None:
+    if Image is None:
+        raise RuntimeError(
+            "Pillow (PIL) is required to build raster assets. Install with: pip install Pillow"
+        )
+
+
+def validate_xml_comment(text: str) -> str:
+    if not isinstance(text, str):
+        raise ValueError(f"XML comment must be a string, got {type(text).__name__}")
+    if "--" in text:
+        raise ValueError("Invalid XML comment: '--' is forbidden inside XML comments")
+    if text.endswith("-"):
+        raise ValueError("Invalid XML comment: trailing '-' is forbidden before '-->'")
+    return text
+
+
+def validate_svg_xml(svg_text: str, label: str = "svg") -> str:
+    if not isinstance(svg_text, str) or not svg_text.strip():
+        raise ValueError(f"Invalid SVG XML ({label}): empty or non-string SVG")
+    for match in XML_COMMENT_RE.finditer(svg_text):
+        validate_xml_comment(match.group(1))
+    try:
+        root = ET.fromstring(svg_text.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid SVG XML ({label}): {exc}") from exc
+    local_tag = root.tag.rsplit("}", 1)[-1]
+    if local_tag != "svg":
+        raise ValueError(f"Invalid SVG XML ({label}): expected root <svg>, got <{root.tag}>")
+    return svg_text
 
 
 def load_mono_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
+    _require_pillow()
     candidates = [
+        # macOS
         "/System/Library/Fonts/Menlo.ttc",
         "/System/Library/Fonts/SFNSMono.ttf",
         "/System/Library/Fonts/Monaco.ttf",
         "/Library/Fonts/Courier New Bold.ttf" if bold else "/Library/Fonts/Courier New.ttf",
+        # Linux
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf" if bold else "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf" if bold else "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        # Windows
+        "C:/Windows/Fonts/consolab.ttf" if bold else "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/courbd.ttf" if bold else "C:/Windows/Fonts/cour.ttf",
+        "C:/Windows/Fonts/cour.ttf",
     ]
+    seen = set()
     for c in candidates:
+        if c in seen:
+            continue
+        seen.add(c)
         if os.path.exists(c):
             try:
                 idx = 1 if (bold and c.endswith(".ttc")) else 0
                 return ImageFont.truetype(c, size=size, index=idx)
-            except Exception:
+            except OSError:
                 try:
                     return ImageFont.truetype(c, size=size)
-                except Exception:
+                except OSError as exc:
+                    print(
+                        f"[build-assets] WARNING: failed to load monospace font {c}: {exc}",
+                        file=sys.stderr,
+                    )
                     continue
-    return ImageFont.load_default()
+    print(
+        f"[build-assets] WARNING: no system monospace font found (size={size}, bold={bold}); "
+        "falling back to Pillow default font",
+        file=sys.stderr,
+    )
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def build_character_logos(src_path: Path):
+    _require_pillow()
     raw = Image.open(src_path).convert("L")
     inv = ImageOps.invert(raw)
     mask_bbox = inv.point(lambda p: 255 if p > 35 else 0)
@@ -113,6 +189,7 @@ def build_character_logos(src_path: Path):
 
 
 def crop_square_avatar(logo_dark: Image.Image, size: int, with_dark_badge_bg: bool = False) -> Image.Image:
+    _require_pillow()
     alpha = logo_dark.getchannel("A")
     bbox = alpha.getbbox() or (0, 0, logo_dark.width, logo_dark.height)
     cropped = logo_dark.crop(bbox)
@@ -154,6 +231,7 @@ def crop_square_avatar(logo_dark: Image.Image, size: int, with_dark_badge_bg: bo
 
 
 def build_badge(logo_dark: Image.Image) -> tuple[Image.Image, str]:
+    _require_pillow()
     W, H = 912, 56
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -190,17 +268,23 @@ def build_badge(logo_dark: Image.Image) -> tuple[Image.Image, str]:
     img.save(buf, format="PNG", optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
+    aria_label = "EdgeLord Stress-Tested: Bad Inputs Blocked, Rush-Hour Ready, Tested for Real"
+    title_text = "EdgeLord Stress-Tested — Bad Inputs Blocked · Rush-Hour Ready · Tested for Real"
+    href_value = f"data:image/png;base64,{b64}"
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="456" height="28" viewBox="0 0 456 28" '
-        'role="img" aria-label="EdgeLord Stress-Tested: Bad Inputs Blocked, Rush-Hour Ready, Tested for Real">\n'
-        "  <title>EdgeLord Stress-Tested — Bad Inputs Blocked · Rush-Hour Ready · Tested for Real</title>\n"
-        f'  <image href="data:image/png;base64,{b64}" x="0" y="0" width="456" height="28"/>\n'
+        f'<svg xmlns={xml_quoteattr("http://www.w3.org/2000/svg")} '
+        f'width={xml_quoteattr("456")} height={xml_quoteattr("28")} viewBox={xml_quoteattr("0 0 456 28")} '
+        f'role={xml_quoteattr("img")} aria-label={xml_quoteattr(aria_label)}>\n'
+        f"  <title>{xml_escape(title_text)}</title>\n"
+        f'  <image href={xml_quoteattr(href_value)} x={xml_quoteattr("0")} y={xml_quoteattr("0")} '
+        f'width={xml_quoteattr("456")} height={xml_quoteattr("28")}/>\n'
         "</svg>\n"
     )
-    return img, svg
+    return img, validate_svg_xml(svg, label="badge.svg")
 
 
 def build_seal(logo_dark: Image.Image, tagline_persona: str = "Ruckus Ronnie") -> tuple[Image.Image, str]:
+    _require_pillow()
     W, H = 660, 316
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -254,20 +338,30 @@ def build_seal(logo_dark: Image.Image, tagline_persona: str = "Ruckus Ronnie") -
     img.save(buf, format="PNG", optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
+    aria_label = "Stress-Tested and Hardened with EdgeLord: Tough Inputs, Rush Traffic, Safe Defaults"
+    title_text = "Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked"
+    href_value = f"data:image/png;base64,{b64}"
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="380" height="182" viewBox="0 0 660 316" '
-        'role="img" aria-label="Stress-Tested and Hardened with EdgeLord: Tough Inputs, Rush Traffic, Safe Defaults">\n'
-        "  <title>Stress-Tested &amp; Hardened with EdgeLord — Real-World Stress &amp; Edge-Case Checked</title>\n"
-        f'  <image href="data:image/png;base64,{b64}" x="0" y="0" width="660" height="316"/>\n'
+        f'<svg xmlns={xml_quoteattr("http://www.w3.org/2000/svg")} '
+        f'width={xml_quoteattr("380")} height={xml_quoteattr("182")} viewBox={xml_quoteattr("0 0 660 316")} '
+        f'role={xml_quoteattr("img")} aria-label={xml_quoteattr(aria_label)}>\n'
+        f"  <title>{xml_escape(title_text)}</title>\n"
+        f'  <image href={xml_quoteattr(href_value)} x={xml_quoteattr("0")} y={xml_quoteattr("0")} '
+        f'width={xml_quoteattr("660")} height={xml_quoteattr("316")}/>\n'
         "</svg>\n"
     )
-    return img, svg
+    return img, validate_svg_xml(svg, label="seal.svg")
 
 
-def build_icns(logo_dark: Image.Image, out_icns_path: Path):
+def build_icns(logo_dark: Image.Image, out_icns_path: Path) -> bool:
     iconutil_bin = shutil.which("iconutil")
     if not iconutil_bin:
-        return
+        print(
+            f"[build-assets] WARNING: 'iconutil' not found on PATH; skipping {out_icns_path}",
+            file=sys.stderr,
+        )
+        return False
+    _require_pillow()
     with tempfile.TemporaryDirectory() as tmp:
         iconset = Path(tmp) / "edgelord.iconset"
         iconset.mkdir(parents=True, exist_ok=True)
@@ -286,11 +380,33 @@ def build_icns(logo_dark: Image.Image, out_icns_path: Path):
         for fname, sz in pairs:
             tile = crop_square_avatar(logo_dark, sz, with_dark_badge_bg=True)
             tile.save(iconset / fname, format="PNG")
-        subprocess.run([iconutil_bin, "-c", "icns", str(iconset), "-o", str(out_icns_path)], check=False)
+        try:
+            res = subprocess.run(
+                [iconutil_bin, "-c", "icns", str(iconset), "-o", str(out_icns_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            print(
+                f"[build-assets] WARNING: failed to execute iconutil for {out_icns_path}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            print(
+                f"[build-assets] WARNING: iconutil failed (exit {res.returncode}) for {out_icns_path}"
+                + (f": {detail}" if detail else ""),
+                file=sys.stderr,
+            )
+            return False
+        return True
 
 
 def build_duo_hero(ronica_dark: Image.Image, ron_dark: Image.Image) -> Image.Image:
     """Builds a clean transparent dual-character portrait banner pairing Ruckus Ronica (Option C, default) and Ruckus Ron (Option A)."""
+    _require_pillow()
     W, H = 1200, 680
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
@@ -349,16 +465,21 @@ def build_persona_files(prefix: str, src_path: Path, display_name: str):
 
     badge_img, badge_svg = build_badge(logo_dark)
     badge_img.save(ASSETS_DIR / f"{prefix}-badge.png", format="PNG", optimize=True)
-    (ASSETS_DIR / f"{prefix}-badge.svg").write_text(badge_svg, encoding="utf-8")
+    (ASSETS_DIR / f"{prefix}-badge.svg").write_text(
+        validate_svg_xml(badge_svg, label=f"{prefix}-badge.svg"), encoding="utf-8"
+    )
 
     seal_img, seal_svg = build_seal(logo_dark, tagline_persona=display_name)
     seal_img.save(ASSETS_DIR / f"{prefix}-seal.png", format="PNG", optimize=True)
-    (ASSETS_DIR / f"{prefix}-seal.svg").write_text(seal_svg, encoding="utf-8")
+    (ASSETS_DIR / f"{prefix}-seal.svg").write_text(
+        validate_svg_xml(seal_svg, label=f"{prefix}-seal.svg"), encoding="utf-8"
+    )
 
     return logo_ink, logo_dark, logo_card
 
 
 def activate_default_persona(persona: str):
+    _require_pillow()
     p = "ron" if persona == "ron" else "ronica"
     for suffix in ["logo.png", "logo-dark.png", "favicon.ico", "apple-touch-icon.png", "badge.png", "badge.svg", "seal.png", "seal.svg"]:
         shutil.copy2(ASSETS_DIR / f"{p}-{suffix}", ASSETS_DIR / suffix)
@@ -375,6 +496,7 @@ def main():
     parser = argparse.ArgumentParser(description="Build EdgeLord Ruckus Ronica (Option C, default) and Ruckus Ron (Option A) assets")
     parser.add_argument("--persona", default="ronica", choices=["ronica", "ron"], help="Default persona to populate top-level assets/*")
     args = parser.parse_args()
+    _require_pillow()
 
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     ron_src = ASSETS_DIR / "ron-hero.png"

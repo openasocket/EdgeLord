@@ -172,6 +172,24 @@ test('standalone syncAllHarnesses round-trips Antigravity skills -> agents with 
     assert.strictEqual(fs.existsSync(path.join(agyPluginDir, 'agents.disabled', 'edgelord-redteam.md')), true);
     assert.strictEqual(fs.existsSync(path.join(ROOT, 'agents', 'edgelord.md')), true, 'repo agents/ must remain intact');
 
+    // Authoritative Crew Ruling #2: skills mode drops dangling "agents" key in plugin.json & .cursor-plugin/plugin.json
+    const skillsRootManifest = JSON.parse(fs.readFileSync(path.join(agyPluginDir, 'plugin.json'), 'utf8'));
+    const skillsCursorManifest = JSON.parse(
+      fs.readFileSync(path.join(agyPluginDir, '.cursor-plugin', 'plugin.json'), 'utf8')
+    );
+    assert.strictEqual(
+      Object.prototype.hasOwnProperty.call(skillsRootManifest, 'agents'),
+      false,
+      'skills mode must drop "agents" from plugin.json'
+    );
+    assert.strictEqual(
+      Object.prototype.hasOwnProperty.call(skillsCursorManifest, 'agents'),
+      false,
+      'skills mode must drop "agents" from .cursor-plugin/plugin.json'
+    );
+    assert.strictEqual(skillsRootManifest.skills, './skills');
+    assert.strictEqual(skillsCursorManifest.skills, './skills');
+
     const skillsGeminiMd = fs.readFileSync(geminiMdPath, 'utf8');
     assert.ok(skillsGeminiMd.includes('# Personal Rules\n\nKeep my custom instructions intact.'));
     assert.ok(skillsGeminiMd.includes(AGY_RULE_START));
@@ -192,6 +210,17 @@ test('standalone syncAllHarnesses round-trips Antigravity skills -> agents with 
     assert.strictEqual(fs.existsSync(path.join(agyPluginDir, 'agents.disabled')), false, 'agents mode restores agents/');
     assert.strictEqual(fs.existsSync(path.join(agyPluginDir, 'agents', 'edgelord.md')), true);
     assert.strictEqual(fs.existsSync(path.join(agyPluginDir, 'agents', 'edgelord-redteam.md')), true);
+
+    const agentsRootManifest = JSON.parse(fs.readFileSync(path.join(agyPluginDir, 'plugin.json'), 'utf8'));
+    const agentsCursorManifest = JSON.parse(
+      fs.readFileSync(path.join(agyPluginDir, '.cursor-plugin', 'plugin.json'), 'utf8')
+    );
+    assert.strictEqual(agentsRootManifest.agents, './agents', 'agents mode must restore "agents": "./agents" in plugin.json');
+    assert.strictEqual(
+      agentsCursorManifest.agents,
+      './agents',
+      'agents mode must restore "agents": "./agents" in .cursor-plugin/plugin.json'
+    );
 
     const agentsGeminiMd = fs.readFileSync(geminiMdPath, 'utf8');
     assert.strictEqual(agentsGeminiMd.includes(AGY_RULE_START), false);
@@ -252,6 +281,47 @@ test('applyAntigravityPluginMode and syncAntigravityGlobalRule fail closed on sy
     assert.throws(
       () => syncAntigravityGlobalRule(homeSymGemini, 'skills'),
       /Refusing symlink at Antigravity \.gemini dir/
+    );
+
+    // 6. applyAntigravityPluginMode accepts stopDir so symlinked parent above HOME succeeds while symlink inside HOME still fails
+    const realHomeRoot = path.join(tmp, 'real-home-root');
+    const symHomeRoot = path.join(tmp, 'sym-home-root');
+    const realUserHome = path.join(realHomeRoot, 'user');
+    const realPluginDir = path.join(realUserHome, '.gemini', 'config', 'plugins', 'edgelord');
+    fs.mkdirSync(path.join(realPluginDir, 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(realPluginDir, 'agents', 'edgelord.md'), '# Agent\n', 'utf8');
+    fs.writeFileSync(
+      path.join(realPluginDir, 'plugin.json'),
+      JSON.stringify({ name: 'edgelord', agents: './agents', skills: './skills' }) + '\n',
+      'utf8'
+    );
+    fs.symlinkSync(realHomeRoot, symHomeRoot, 'dir');
+
+    const symUserHome = path.join(symHomeRoot, 'user');
+    const symPluginUnderSymHome = path.join(symUserHome, '.gemini', 'config', 'plugins', 'edgelord');
+    const stopDirRes = applyAntigravityPluginMode(symPluginUnderSymHome, 'skills', symUserHome);
+    assert.strictEqual(stopDirRes.mode, 'skills');
+    assert.strictEqual(stopDirRes.changed, true);
+    assert.strictEqual(fs.existsSync(path.join(realPluginDir, 'agents.disabled', 'edgelord.md')), true);
+
+    // Round-trip back via options object { stopDir }
+    const stopDirOptsRes = applyAntigravityPluginMode(symPluginUnderSymHome, 'agents', { stopDir: symUserHome });
+    assert.strictEqual(stopDirOptsRes.mode, 'agents');
+    assert.strictEqual(stopDirOptsRes.changed, true);
+    assert.strictEqual(fs.existsSync(path.join(realPluginDir, 'agents', 'edgelord.md')), true);
+
+    // Symlink inside stopDir (e.g. .gemini/config/plugins is a symlink) MUST still be rejected
+    const homeWithSymPlugins = path.join(tmp, 'home-sym-plugins');
+    fs.mkdirSync(path.join(homeWithSymPlugins, '.gemini', 'config'), { recursive: true });
+    fs.symlinkSync(decoyDir, path.join(homeWithSymPlugins, '.gemini', 'config', 'plugins'), 'dir');
+    assert.throws(
+      () =>
+        applyAntigravityPluginMode(
+          path.join(homeWithSymPlugins, '.gemini', 'config', 'plugins', 'edgelord'),
+          'skills',
+          homeWithSymPlugins
+        ),
+      /Refusing symlink at Antigravity plugin dir/
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

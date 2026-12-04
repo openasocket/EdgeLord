@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} · Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node-version: 18
+          - os: ubuntu-latest
+            node-version: 20
+          - os: ubuntu-latest
+            node-version: 22
+          - os: macos-latest
+            node-version: 22
+          - os: windows-latest
+            node-version: 22
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run test suite
+        run: npm test
+
+  hygiene:
+    name: Assets & Packaging Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify SVG XML well-formedness and Python build script syntax
+        run: |
+          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("assets/*.svg")); assert files, "expected assets/*.svg"; [ET.parse(p) for p in files]; print(f"OK: {len(files)} SVG files well-formed")'
+          python3 -m py_compile scripts/build-assets.py
+
+      - name: Verify npm pack allowlist hygiene
+        run: |
+          node -e '
+            const { execFileSync } = require("child_process");
+            const out = execFileSync("npm", ["pack", "--dry-run", "--json"], { encoding: "utf8" });
+            const parsed = JSON.parse(out);
+            const files = (parsed[0] && parsed[0].files ? parsed[0].files : []).map((f) => f.path);
+            if (files.length === 0) throw new Error("npm pack produced empty file list");
+            const forbidden = [
+              /\.png$/i,
+              /\.icns$/i,
+              /\.ico$/i,
+              /\.iconset\//i,
+              /^test\//,
+              /^scripts\/build-assets\.py$/,
+              /^\.edgelord\.json$/,
+              /^CLAUDE\.md$/,
+              /^\.maestro\//,
+              /^\.crew\/flashmob\//,
+              /^\.neckbeard\.json$/,
+              /^\.github\/workflows\//,
+            ];
+            const bad = files.filter((p) => forbidden.some((re) => re.test(p)));
+            if (bad.length > 0) {
+              throw new Error("Forbidden files in npm pack output:\n" + bad.join("\n"));
+            }
+            for (const required of ["package.json", "plugin.json", "crew-persona.json", "INSTALL.md", "README.md", "scripts/install-all.js"]) {
+              if (!files.includes(required)) {
+                throw new Error(`Missing required file in npm pack output: ${required}`);
+              }
+            }
+            console.log(`OK: npm pack ships ${files.length} allowlisted files with 0 forbidden entries`);
+          '

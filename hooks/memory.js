@@ -18,11 +18,20 @@ const fs = require('fs');
 const path = require('path');
 const { createHash } = require('crypto');
 const {
+  assertNoAncestorSymlinks,
+  readRegularFileBoundedIfExists,
+  appendFileNoFollow,
+} = require('../lib/fs-safe');
+const {
   resolveCrewConfigDir,
   atomicWriteFile,
   estimateTokens,
   truncateToTokenBudget,
 } = require('./lib');
+
+const MAX_MEMORY_JSONL_BYTES = 4 * 1024 * 1024;
+const MAX_MEMORY_JSON_BYTES = 256 * 1024;
+const MAX_LEARNED_SKILL_BYTES = 256 * 1024;
 const {
   sanitizeText,
   findSensitiveViolation,
@@ -121,19 +130,36 @@ function assertContainedPath(parentDir, targetPath, label = 'path', allowEqual =
   const resolvedTarget = path.resolve(targetPath);
   const rel = path.relative(resolvedParent, resolvedTarget);
   if (rel === '') {
-    if (allowEqual) return resolvedTarget;
-    throw new Error(`Path containment violation (${label})`);
-  }
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!allowEqual) {
+      throw new Error(`Path containment violation (${label})`);
+    }
+  } else if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Path containment violation (${label}): escapes container`);
   }
-  try {
-    if (fs.existsSync(resolvedTarget)) {
-      const st = fs.lstatSync(resolvedTarget);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Symlink containment violation (${label}): symlinks rejected`);
-      }
+
+  // Check every path segment from resolvedParent down to resolvedTarget with lstatSync
+  // (never gated on fs.existsSync, which returns false for dangling symlinks).
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let current = resolvedParent;
+  const toCheck = [resolvedParent];
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    toCheck.push(current);
+  }
+  for (const candidate of toCheck) {
+    let st;
+    try {
+      st = fs.lstatSync(candidate);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw err;
     }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Symlink containment violation (${label}): symlinks rejected`);
+    }
+  }
+
+  try {
     if (fs.existsSync(resolvedParent) && fs.existsSync(resolvedTarget)) {
       const realParent = fs.realpathSync(resolvedParent);
       const realTarget = fs.realpathSync(resolvedTarget);
@@ -187,10 +213,9 @@ function readCrewPolicyReadOnly(root) {
   if (!root) return null;
   const fp = path.join(root, '.crew.json');
   try {
-    if (!fs.existsSync(fp)) return null;
-    const st = fs.lstatSync(fp);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    const raw = readRegularFileBoundedIfExists(fp, MAX_MEMORY_JSON_BYTES, '.crew.json', root);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
@@ -243,13 +268,13 @@ function resolveMemoryPaths(opts = {}, env = process.env) {
       isRegulated: true,
       scope: `enclave/${enclaveId}`,
       agentDir,
-      preferencesFile: path.join(agentDir, 'preferences.jsonl'),
-      insightsFile: path.join(agentDir, 'insights.jsonl'),
-      learnedSkillsDir: path.join(agentDir, 'learned-skills'),
-      deadEndsFile: path.join(agentDir, 'dead-ends.jsonl'),
+      preferencesFile: assertContainedPath(agentDir, path.join(agentDir, 'preferences.jsonl'), 'preferencesFile'),
+      insightsFile: assertContainedPath(agentDir, path.join(agentDir, 'insights.jsonl'), 'insightsFile'),
+      learnedSkillsDir: assertContainedPath(agentDir, path.join(agentDir, 'learned-skills'), 'learnedSkillsDir'),
+      deadEndsFile: assertContainedPath(agentDir, path.join(agentDir, 'dead-ends.jsonl'), 'deadEndsFile'),
       teamDir,
-      canonTruthFile: path.join(teamDir, 'canon-truth.json'),
-      causalGraphFile: path.join(teamDir, 'causal-graph.jsonl'),
+      canonTruthFile: assertContainedPath(teamDir, path.join(teamDir, 'canon-truth.json'), 'canonTruthFile'),
+      causalGraphFile: assertContainedPath(teamDir, path.join(teamDir, 'causal-graph.jsonl'), 'causalGraphFile'),
       grpoFile,
     };
   }
@@ -267,13 +292,13 @@ function resolveMemoryPaths(opts = {}, env = process.env) {
     isRegulated: false,
     scope: `commercial/${teamSlug}`,
     agentDir,
-    preferencesFile: path.join(agentDir, 'preferences.jsonl'),
-    insightsFile: path.join(agentDir, 'insights.jsonl'),
-    learnedSkillsDir: path.join(agentDir, 'learned-skills'),
-    deadEndsFile: path.join(agentDir, 'dead-ends.jsonl'),
+    preferencesFile: assertContainedPath(agentDir, path.join(agentDir, 'preferences.jsonl'), 'preferencesFile'),
+    insightsFile: assertContainedPath(agentDir, path.join(agentDir, 'insights.jsonl'), 'insightsFile'),
+    learnedSkillsDir: assertContainedPath(agentDir, path.join(agentDir, 'learned-skills'), 'learnedSkillsDir'),
+    deadEndsFile: assertContainedPath(agentDir, path.join(agentDir, 'dead-ends.jsonl'), 'deadEndsFile'),
     teamDir,
-    canonTruthFile: path.join(teamDir, 'canon-truth.json'),
-    causalGraphFile: path.join(teamDir, 'causal-graph.jsonl'),
+    canonTruthFile: assertContainedPath(teamDir, path.join(teamDir, 'canon-truth.json'), 'canonTruthFile'),
+    causalGraphFile: assertContainedPath(teamDir, path.join(teamDir, 'causal-graph.jsonl'), 'causalGraphFile'),
     grpoFile,
   };
 }
@@ -319,11 +344,11 @@ function sanitizeTags(rawTags) {
 }
 
 function readJsonlRecords(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return [];
+  if (!filePath) return [];
   try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return [];
-    const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+    const raw = readRegularFileBoundedIfExists(filePath, MAX_MEMORY_JSONL_BYTES, 'memory JSONL');
+    if (raw === null) return [];
+    const lines = raw.split('\n');
     const out = [];
     for (const line of lines) {
       const trimmed = line.trim();
@@ -418,7 +443,8 @@ function readLearnedSkills(paths) {
     const fullPath = assertContainedPath(paths.learnedSkillsDir, path.join(paths.learnedSkillsDir, fileName), 'learnedSkill');
     let raw;
     try {
-      raw = fs.readFileSync(fullPath, 'utf8');
+      raw = readRegularFileBoundedIfExists(fullPath, MAX_LEARNED_SKILL_BYTES, 'learned skill', paths.learnedSkillsDir);
+      if (raw === null) continue;
     } catch {
       continue;
     }
@@ -537,10 +563,10 @@ function addMemoryRecord(opts, rawBucket, rawRecord, env = process.env) {
 function readTeamTruth(opts = {}, env = process.env) {
   const paths = resolveMemoryPaths(opts, env);
   try {
-    if (!fs.existsSync(paths.canonTruthFile)) return null;
-    const st = fs.lstatSync(paths.canonTruthFile);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    return JSON.parse(fs.readFileSync(paths.canonTruthFile, 'utf8'));
+    const raw = readRegularFileBoundedIfExists(paths.canonTruthFile, MAX_MEMORY_JSON_BYTES, 'canon-truth.json', paths.teamDir);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -589,8 +615,10 @@ function appendCausalEdge(opts = {}, edge = {}, env = process.env) {
   };
   if (!record.summary) throw new Error('Causal graph edge requires a non-empty summary');
   const line = serializeBoundedJsonlLine(record);
-  fs.mkdirSync(path.dirname(paths.causalGraphFile), { recursive: true, mode: 0o700 });
-  fs.appendFileSync(paths.causalGraphFile, line, { encoding: 'utf8', mode: 0o600 });
+  const safePath = assertContainedPath(paths.teamDir, paths.causalGraphFile, 'causalGraphFile');
+  assertNoAncestorSymlinks(path.dirname(safePath), 'causal-graph dir', paths.baseDir);
+  fs.mkdirSync(path.dirname(safePath), { recursive: true, mode: 0o700 });
+  appendFileNoFollow(safePath, line, 'causal-graph.jsonl', 0o600, paths.baseDir);
   return record;
 }
 
@@ -622,8 +650,10 @@ function recordGrpoSignal(opts = {}, signal = {}, env = process.env) {
   };
 
   const line = serializeBoundedJsonlLine(record);
-  fs.mkdirSync(path.dirname(paths.grpoFile), { recursive: true, mode: 0o700 });
-  fs.appendFileSync(paths.grpoFile, line, { encoding: 'utf8', mode: 0o600 });
+  const safeGrpo = assertContainedPath(paths.baseDir, paths.grpoFile, 'grpoFile');
+  assertNoAncestorSymlinks(path.dirname(safeGrpo), 'grpo dir', paths.baseDir);
+  fs.mkdirSync(path.dirname(safeGrpo), { recursive: true, mode: 0o700 });
+  appendFileNoFollow(safeGrpo, line, 'grpo-signals.jsonl', 0o600, paths.baseDir);
 
   if (record.targetMemoryId) {
     for (const bucket of ['preferences', 'insights', 'dead-ends']) {
@@ -925,6 +955,7 @@ module.exports = {
   normalizeBucket,
   normalizeCompartment,
   validateStrictSlug,
+  assertContainedPath,
   resolveMemoryPaths,
   computeEffectiveConfidence,
   addMemoryRecord,

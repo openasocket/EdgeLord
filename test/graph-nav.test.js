@@ -164,7 +164,9 @@ test('installer CLI flag parsing accepts tri-state SlopTimize/Graph-Nav flags an
   assert.strictEqual(empty.graphNavigationMode, undefined);
   assert.strictEqual(empty.dryRun, false);
   assert.strictEqual(empty.json, false);
-  assert.strictEqual(empty.autoPull, true);
+  assert.strictEqual(empty.autoPull, false);
+  assert.strictEqual(parseCliArgs(['--pull']).autoPull, true);
+  assert.strictEqual(parseCliArgs(['--pull', '--no-pull']).autoPull, false);
 
   // Shorthand enable / disable flags
   const enabled = parseCliArgs(['--sloptimize', '--graph-nav', '--dry-run', '--json', '--no-pull']);
