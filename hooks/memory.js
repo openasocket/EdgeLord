@@ -448,9 +448,10 @@ function readLearnedSkills(paths) {
     } catch {
       continue;
     }
-    const fmMatch = raw.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+    const normalized = raw.replace(/\r\n/g, '\n');
+    const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
     const meta = {};
-    let body = raw.trim();
+    let body = normalized.trim();
     if (fmMatch) {
       for (const line of fmMatch[1].split('\n')) {
         const idx = line.indexOf(':');
