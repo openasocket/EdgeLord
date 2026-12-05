@@ -184,6 +184,12 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
     'Evidence-Only Approval:',
     'Gates Before Agreement:',
     'social pressure',
+    'Crew: EdgeLord',
+    'CREW_GIT_TRAILERS=0',
+    'gitTrailers',
+    'bulleted body',
+    '## What\'s Changed',
+    '--generate-notes',
   ]) {
     assert.ok(agents.includes(requiredPhrase), `AGENTS.md missing required phrase: ${requiredPhrase}`);
   }
