@@ -18,7 +18,7 @@ EdgeLord/
 ├── LICENSE                          # MIT license
 ├── SPEC.md                          # This Maestro engineering specification
 ├── CREW_PROTOCOL.md                 # 13-Persona Crew Universe + §4.5 dynamic DomainCraft personas protocol & memory spec
-├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.1.9")
+├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.1.10")
 ├── plugin.json                      # Root plugin manifest (skills, agents; no hooks key)
 ├── crew-persona.json                # §4.5 self-describing persona descriptor (id: edgelord, pipelinePriority: 60)
 ├── gemini-extension.json            # Gemini CLI manifest (contextFileName: AGENTS.md)
@@ -164,11 +164,15 @@ EdgeLord/
 - **`scripts/install-all.js`:** Installs/updates across all 9 harnesses (`claude`, `codex`, `copilot`, `grok`, `antigravity`, `gemini`, `pi`, `opencode`, `cursor`), supports selective `--harness <csv>` targeting, persists tooling preferences, registers `$CREW_CONFIG_DIR/registry/personas/edgelord.json` (stripping `installerTargets` for Rust serde compatibility), delegates Codex TOML migration to `scripts/codex-config.js`, and delegates Cursor sync + `~/.cursor/hooks.json` merging to `scripts/cursor-sync.js`.
 - **`scripts/antigravity-mode.js`:** Reversible Antigravity 1× `skills` (default; moves `agents/` -> `agents.disabled/`, removes dangling `agents` manifest keys, syncs `~/.gemini/GEMINI.md` 1× delegation block) vs. 4× `agents` (`--antigravity-mode=agents` / `CREW_ANTIGRAVITY_MODE=agents`) mode switcher.
 
+### 3.8 Git Commits, `Crew:` Trailers & Explicit Release Notes Policy
+- Every commit made by EdgeLord MUST have a clear subject, a concise bulleted body (what changed + verification; never bare 1-line commits), and a single-line `Crew:` trailer (`Crew: EdgeLord <https://thecrewis.here/edgelord>` or FlashMob `plan.gitTrailer`), skipped ONLY when `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- Every git tag / GitHub Release MUST be published with explicit written Markdown release notes (`gh release create --notes` or `--notes-file` covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link) — never bare `--generate-notes`.
+
 ---
 
 ## 4. Verification & Acceptance Criteria
 
 1. `npm test` runs `node --test test/*.test.js` across all 10 test suites with zero external dependencies and 100% pass rate.
-2. `AGENTS.md` and `skills/edgelord/SKILL.md` body after YAML frontmatter are identical (`<= 110` lines).
+2. `AGENTS.md` and `skills/edgelord/SKILL.md` body after YAML frontmatter are identical (`<= 110` lines), with solo empty `hooks/session-start.js` stdout `<= 1100` tokens.
 3. Zero hardcoded local paths (`/Users/<name>`, `/home/<name>`) or deprecated post-incident breach framing in any tracked user-facing file.
 4. No stray `plugin.json` under `skills/` and no legacy `hooks/hooks.json`; `crew-persona.json` matches all 6 `skills/` directories and all 9 installer harnesses.

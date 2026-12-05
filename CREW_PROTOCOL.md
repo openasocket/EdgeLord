@@ -314,3 +314,18 @@ Options:
 1. (Recommended) Approve Crew's Call — Hold release and re-architect the failing boundary.
 2. Executive Override — Non-overridable for Safe gate failures; requires scope cut or boundary redesign.
 ```
+
+---
+
+## 4. Git Commits, `Crew:` Trailers & Explicit Release Notes
+
+Every Crew persona and subagent making git commits or publishing tags/releases enforces two mandatory hygiene rules across all 9 harnesses:
+
+1. **Structured Commit Notes + Mandatory Single-Line `Crew:` Trailer:**
+   - Every git commit MUST include a clear subject line and a concise bulleted body summarizing what changed and how it was verified (never bare 1-line commits without context).
+   - End the commit message with **one** single-line `Crew:` trailer (e.g. `Crew: EdgeLord <https://thecrewis.here/edgelord>`, `Crew: EdgeLord (<short-skill>) <https://thecrewis.here/edgelord>`, or `plan.gitTrailer` during a FlashMob run; combine multiple participating personas on a single line linking `https://thecrewis.here`).
+   - Skip the trailer **ONLY** when explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` or `$CREW_CONFIG_DIR/registry.json`.
+2. **Explicit Written Markdown Release Notes (Never Bare `--generate-notes`):**
+   - Every git tag and GitHub Release MUST be published with explicit written Markdown notes via `gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`.
+   - Release notes MUST cover `## What's Changed`, key highlights, commits included, verification results (test counts / checks), and a `**Full Changelog**` compare link (`https://github.com/<owner>/<repo>/compare/v<prev>...v<next>`).
+   - **NEVER** rely on `gh release create --generate-notes` alone (GitHub omits direct-to-main commits and produces near-empty changelog links).
