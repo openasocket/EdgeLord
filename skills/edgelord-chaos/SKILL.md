@@ -11,7 +11,7 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Bran
 
 ## Load & State Target Discovery
 
-1. Read `.neckbeard.json` `load`, `boundaryLoad`, and `boundaries.internal.data` (`sql`, `fs`), plus `.propellerhead.json` `invariants`.
+1. Read `.neckbeard.json` `load`, `boundaries` (including `boundaries.internal.data` `sql`, `fs`), and `architecture.flows`, plus `.propellerhead.json` `invariants`.
 2. Identify every stateful read-modify-write path, counter, queue drainer, file writer, or cache updater.
 
 ## Chaos Vectors
@@ -19,7 +19,7 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Bran
 Execute against real code inside the thread's isolated worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`) and ephemeral `os.tmpdir()` harness (preferring a **different model family** than the builder harness whenever `>= 2` model families are available in Crew):
 
 1. **Check-Then-Write (TOCTOU) & Double-Submit Races:**
-   - Fire \(N \ge 10\) concurrent `Promise.all` / parallel worker operations against the same resource ID, session file, or JSON store in the same tick. Verify zero lost updates, zero corrupted JSON lines, and zero duplicate side effects.
+   - Fire `N >= 10` concurrent `Promise.allSettled` / parallel worker operations (matching `hooks/corpus.js` `runConcurrencyChaos`, default `concurrency = 10`, clamped `1..1000`) against the same resource ID, session file, or JSON store in the same tick. Verify zero lost updates, zero corrupted JSON lines, and zero duplicate side effects.
 2. **Non-Idempotent Retry Storms:**
    - Replay the exact same mutation or webhook event 3 times back-to-back. Verify idempotency keys or atomic upserts prevent duplicate records or double charges.
 3. **Mid-Write Crash & Partial State:**
