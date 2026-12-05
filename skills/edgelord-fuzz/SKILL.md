@@ -11,7 +11,7 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Bran
 
 ## Target Selection
 
-1. Read `.neckbeard.json` `boundaries.external.ingress` (`http-in`, `cli-in`, `webhook-in`) and `boundaries.internal.data` (`serde`, `sql`, `fs`), plus `.edgelord.json` active targets.
+1. Read `.neckbeard.json` `boundaries.external.ingress` (`http-in`, `cli-in`, `webhook-in`) and `boundaries.internal.data` (`serde`, `sql`, `fs`), plus `.edgelord.json` `activeTarget`.
 2. Prioritize cross-boundary bridge files (`[ext] ➔ [int]`) where untrusted external bytes hit a serializer, file path resolver, or template emitter.
 
 ## Fuzzing Corpus & Rungs
@@ -19,11 +19,13 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Bran
 Execute the real target functions inside the thread's isolated worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`) and ephemeral `os.tmpdir()` sandbox against `hooks/corpus.js` vectors (preferring a **different model family** than the builder harness whenever `>= 2` model families are available in Crew):
 
 1. **Path & Symlink Escape (`PATH_TRAVERSAL_VECTORS`):**
-   - `../../../etc/passwd`, `..%2f..%2f.env`, `.ai-audit/iocs.d/../manifest.json`, null-byte paths (`file.txt\0.png`), and symlinks pointing outside the workspace root before `fs.realpathSync`.
+   - `../../../etc/passwd`, `..%2f..%2f..%2f.env`, `.ai-audit/iocs.d/../manifest.json`, null-byte paths (`safe-file.txt\u0000.png`), and symlinks pointing outside the workspace root before `fs.realpathSync`.
 2. **Prototype & Type Confusion (`PROTO_POLLUTION_VECTORS`):**
-   - `{"__proto__":{"admin":true}}`, `{"constructor":{"prototype":{"polluted":true}}}`, arrays where objects are expected, `null`, `NaN`, `-1`, `Infinity`, and closed-enum bypass strings.
+   - `{"__proto__":{"admin":true,"isAdmin":true,"role":"superuser"}}`, `{"constructor":{"prototype":{"polluted":true,"authBypass":true}}}`, arrays where objects are expected (`[]`), `null`, `NaN`, `-1`, and closed-enum bypass strings (`__unregistered_enum__`).
 3. **Template, Script & Serializer Breakout (`SCRIPT_BREAKOUT_VECTORS`):**
-   - Raw `\n`, `\r`, `\u2028`, `\u2029` inside single-quoted JS template literals, `</script><script>alert(1)</script>`, deeply nested JSON/YAML payloads, and truncated UTF-8 sequences.
+   - Raw `\n`, `\u2028`, `\u2029`, `</script><script>globalThis.__edgelord_xss=1</script>`, `${process.exit(1)}`, `` `${globalThis.polluted}` ``, `<!--><svg/onload=alert(1)>`, deeply nested JSON/YAML payloads, and truncated UTF-8 sequences.
+4. **SQL Injection (`SQL_INJECTION_VECTORS`, `sql` category):**
+   - `' OR '1'='1' --`, `'; DROP TABLE users; --`, `" UNION SELECT null, secret FROM credentials --`, and `1; WAITFOR DELAY '0:0:5'--`.
 
 ## Verdict & Handoff
 

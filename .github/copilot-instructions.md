@@ -6,6 +6,6 @@ Skills in `skills/`:
 - `edgelord` — default adversarial rules, persona selection (`ron`, `ronica`), and level selection (`lite`, `full`, `paranoid`, `off`).
 - `edgelord-fuzz` — Branch 1: hostile input, path traversal, symlink escape, prototype-pollution, and serializer/template fuzzing.
 - `edgelord-chaos` — Branch 2: concurrency races, double-submits, non-idempotent retries, and load-envelope spike stress testing.
-- `edgelord-redteam` — Branch 3: cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, and indirect prompt injection.
+- `edgelord-redteam` — Branch 3: cross-tenant IDOR auth bypass, `[ext] ➔ [int]` bridge escape, shell/SSRF abuse, indirect prompt injection, Source Comment DLP (real-format SSNs & Luhn-valid payment card PANs), and non-empty `.innerHTML`/`.outerHTML` DOM XSS sink audits.
 - `edgelord-gain` — local red-team telemetry: vectors fired, faults found vs. resolved, and boundary survival rate.
-- `edgelord-memory` — unified `$CREW_CONFIG_DIR` 3-Tier Memory Inspector (`inspect`, `pin`, `edit`, `forget`, `reset`) with enclave compartment isolation.
+- `edgelord-memory` — unified `$CREW_CONFIG_DIR` 3-Tier Memory Inspector (`inspect`, `pin`, `unpin`, `edit`, `forget`, `reset [--keep-pinned]`) with enclave compartment isolation.

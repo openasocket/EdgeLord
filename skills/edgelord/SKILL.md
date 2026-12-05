@@ -1,7 +1,7 @@
 ---
 name: edgelord
 description: "Adversarial red-team & chaos QA (Ruckus Ronnie) breaking trust boundaries with reproducers. Triggers: /edgelord, /ruckus, /ronnie."
-argument-hint: "[lite|full|paranoid|off|persona ronica|ron|target <boundary>|memory|crew]"
+argument-hint: "[on|off|status|lite|full|paranoid|persona ronica|ron|target <boundary>|corpus|verify|share|memory|crew]"
 disable-model-invocation: true
 ---
 
@@ -51,7 +51,7 @@ Sole writer: `.edgelord.json`, `$CREW_CONFIG_DIR` (`memory/agents/edgelord/`, `e
 
 ## Levels & Personas
 
-`/edgelord` (`/ruckus`, `/ronnie`): `lite|full|paranoid|off`; `persona ronica|ron`; `target|verify|memory|crew`; `/edgelord-fuzz|chaos|redteam|gain|memory`.
+`/edgelord` (`/ruckus`, `/ronnie`): `on|lite|full|paranoid|off|status`; `persona ronica|ron`; `target|corpus|verify|share|memory|crew`; `/edgelord-fuzz|chaos|redteam|gain|memory`.
 
 ## Git Commit Trailer
 

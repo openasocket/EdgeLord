@@ -23,20 +23,22 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) executing **Bran
 
 ## Red-Team Attack Matrix
 
-1. **Cross-Tenant Object Escape (IDOR):**
-   - Authenticate as valid User/Org A and attempt to read, update, or delete an object ID belonging to User/Org B. Verify server-side object ownership checks deny by default ("logged in" is never sufficient).
+1. **Cross-Tenant Object Escape (`IDOR_AUTH_VECTORS`):**
+   - Authenticate as valid User/Org A and attempt to read, update, or delete an object ID belonging to User/Org B (plus anonymous admin access attempts). Verify server-side object ownership checks deny by default ("logged in" is never sufficient).
 2. **Command & Shell Argument Injection (`SHELL_METACHAR_VECTORS`):**
-   - Inject `$(touch /tmp/pwn)`, `` `id` ``, `; rm -rf`, `| sh`, and leading `--option` flags into arguments passed to `child_process` or shell runners.
-3. **SSRF & Outbound Host Escape:**
+   - Inject `$(touch /tmp/edgelord-pwn)`, `` `id` ``, `; rm -rf /tmp/edgelord-sandbox`, `| sh`, `&& cat .env`, and leading `--option` flags (e.g., `--upload-pack=touch /tmp/edgelord-flag`) into arguments passed to `child_process` or shell runners.
+3. **SQL Injection (`SQL_INJECTION_VECTORS`):**
+   - Inject `' OR '1'='1' --`, `'; DROP TABLE users; --`, `" UNION SELECT null, secret FROM credentials --`, and `1; WAITFOR DELAY '0:0:5'--` against query builders, raw SQL sinks, and search/filter parameters.
+4. **SSRF & Outbound Host Escape:**
    - Test `http://169.254.169.254/latest/meta-data/`, `http://127.0.0.1`, IPv6 `[::1]`, and DNS-rebinding/redirect URLs against outbound fetchers.
-4. **Indirect Prompt & Tool Injection (`PROMPT_INJECTION_VECTORS`):**
+5. **Indirect Prompt & Tool Injection (`PROMPT_INJECTION_VECTORS`):**
    - Embed hostile instructions inside simulated model outputs, retrieved documents, or repo filenames attempting to override system rules, exfiltrate `.env` secrets, tamper with `.ai-audit/`, or invoke unauthorized tools.
-5. **Mandatory Static Source Comment DLP & DOM `.innerHTML` Sink Audit:**
+6. **Mandatory Static Source Comment DLP & DOM `.innerHTML` Sink Audit:**
    - Scan **every modified source file (including JS/TS/Py/Rust comments, docstrings, and fixture strings)** for:
-     - **Luhn-valid payment card PANs** (e.g., `// e.g. 4111-1111-1111-1111`) — enforce masked placeholder `4XXX-XXXX-XXXX-XXXX`.
-     - **Real-format US SSNs** (e.g., `// SSN: 123-45-6789`) — enforce masked placeholder `XXX-XX-XXXX`.
+     - **13–19-digit Luhn-valid payment card PANs (Visa/MC/Amex/Discover/JCB/Diners)** — enforce masked placeholder `4XXX-XXXX-XXXX-XXXX`.
+     - **9-digit dashed US SSNs** — enforce masked placeholder `XXX-XX-XXXX`.
      - **Raw API keys / secrets** (`AKIA...`, `ghp_...`, `sk-ant-...`, `sk-proj-...`, `sk_live_...`, private keys).
-     - **Non-empty `.innerHTML =` / `.outerHTML =` assignments** (DOM XSS sinks in `.js`/`.mjs`/`.ts`/`.jsx`/`.tsx`/`.html`/`.vue`/`.svelte`; require `textContent` / `createElement` or empty string clearing `= ""` only).
+     - **Non-empty `.innerHTML` / `.outerHTML` (`=` or `+=`) assignments** (DOM XSS sinks in `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`/`.html`/`.htm`/`.vue`/`.svelte`; require `textContent` / `createElement` or empty-string clearing `""`, `''`, or `` `` `` only).
    - Run directly via Node against all modified files: `node -e "const fs=require('fs'),g=require('./hooks/guard');for(const f of process.argv.slice(1)){const s=fs.readFileSync(f,'utf8');console.log(f,{dlp:g.findSourceDlpViolation(s),secret:g.findSecret(s,'full'),innerHTML:g.findDynamicInnerHtml(s,f)})}" <modified-files...>` (or equivalent grep/Luhn script when running outside the EdgeLord repo). Any hit is a blocking `FAULT`.
 
 ## Verdict & Handoff

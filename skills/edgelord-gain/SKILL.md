@@ -12,13 +12,15 @@ You are **Ruckus Ronnie** (**Ruckus Ronica** or **Ruckus Ron**) reporting local 
 ## Telemetry Sources
 
 1. **Repo-Local Campaign Store (`.edgelord.json` or `~/.config/edgelord/projects/`):**
-   - `persona` (`ronica` | `ron`), `vectorsFired`, `openFaults` (mirrored to legacy `openBreaches` for sibling peer compatibility), `blockedByShield`, and per-boundary `campaigns` (`id`, `targetBoundary`, `vector`, `outcome`, `reproducer`).
-2. **Cross-Boundary Bridge Coverage (`.neckbeard.json`):**
+   - `shared`, `persona` (`ronica` | `ron`), `activeTarget`, `vectorsFired`, `openFaults` (mirrored to legacy `openBreaches` for sibling peer compatibility), `blockedByShield`, and per-boundary `campaigns` (`id`, `targetBoundary`, `vector`, `outcome`, `reproducer`, optional `rounds` `1..99`).
+2. **Cross-Workspace Telemetry (`$XDG_CONFIG_HOME/edgelord/telemetry/workspaces-meta.json`, default `~/.config/edgelord/telemetry/workspaces-meta.json`):**
+   - Sanitized cross-workspace campaign totals (`persona`, `vectorsFired`, `openFaults` / legacy `openBreaches`, `blockedByShield`, `updatedAtIso`) synced by `hooks/campaign.js`.
+3. **Cross-Boundary Bridge Coverage (`.neckbeard.json`):**
    - Compare tested `targetBoundary` entries in `.edgelord.json` against total `[ext] ➔ [int]` bridges in `.neckbeard.json`.
-3. **Shared Crew PM Intake Queue (`.rainmaker-inbox.jsonl`):**
+4. **Shared Crew PM Intake Queue (`.rainmaker-inbox.jsonl`):**
    - Count `from: "edgelord"` (`kind: "redteam-fault"`, plus legacy `"redteam-breach"`) proposals by status (`pending`, `approved`, `resolved`).
-4. **PreToolUse Guard Stats (`guard-stats.json`):**
-   - Total blocked secrets, uncensored store writes, `.ai-audit/` tamper attempts, and rejected happy-path mock cheats.
+5. **PreToolUse Guard Stats (`$EDGELORD_STATE_DIR/guard-stats.json`, default `os.tmpdir()/edgelord-<uid>/guard-stats.json`):**
+   - Total and per-category `byKind` counters across all 9 kinds recorded by `hooks/guard.js`: `vibes-tamper`, `single-owner`, `memory-policy`, `config-censor`, `mock-cheat`, `source-dlp`, `dom-xss-sink`, `unsafe-op`, and `secret`.
 
 ## Output Format
 
