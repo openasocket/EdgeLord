@@ -27,6 +27,7 @@
     ".opencode/",
     ".crew/sparks.example.yaml",
     "agents/",
+    "engine/",
     "hooks/",
     "lib/",
     "pi-extension/",
@@ -39,11 +40,13 @@
   ],
   "pi": "./pi-extension/index.js",
   "bin": {
-    "edgelord-sync": "./scripts/install-all.js"
+    "edgelord-sync": "./scripts/install-all.js",
+    "edgelord-chaos": "./engine/cli.js"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
     "sync": "node scripts/install-all.js",
-    "install:all": "node scripts/install-all.js"
+    "install:all": "node scripts/install-all.js",
+    "chaos:run": "node engine/cli.js"
   }
 }

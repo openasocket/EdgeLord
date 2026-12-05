@@ -145,15 +145,22 @@ test('required SPEC.md repository layout exists', () => {
     /^\.edgelord\.json$/,
     /^\.maestro(?:\/|$)/,
     /^\.crew\/flashmob(?:\/|$)/,
+    /^\.local(?:\/|$)/,
   ];
   for (const entry of pkg.files) {
     for (const re of disallowedInFiles) {
       assert.strictEqual(re.test(entry), false, `package.json files allowlist must exclude ${entry} (matched ${re})`);
     }
   }
-  for (const requiredFileEntry of ['INSTALL.md', 'README.md', 'plugin.json', 'crew-persona.json', 'lib/', 'hooks/', 'skills/', 'scripts/install-all.js']) {
+  for (const requiredFileEntry of ['INSTALL.md', 'README.md', 'plugin.json', 'crew-persona.json', 'engine/', 'lib/', 'hooks/', 'skills/', 'scripts/install-all.js']) {
     assert.ok(pkg.files.includes(requiredFileEntry), `package.json files allowlist must include ${requiredFileEntry}`);
   }
+  assert.strictEqual(pkg.bin['edgelord-chaos'], './engine/cli.js', 'package.json bin must expose edgelord-chaos -> ./engine/cli.js');
+  assert.strictEqual(pkg.scripts['chaos:run'], 'node engine/cli.js', 'package.json scripts must expose chaos:run -> node engine/cli.js');
+  const gitignoreLines = readText('.gitignore')
+    .split(/\r?\n/)
+    .map((line) => line.trim());
+  assert.ok(gitignoreLines.includes('.local/'), '.gitignore must exclude .local/ raw chaos/fuzz logs');
 });
 
 test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
