@@ -636,16 +636,22 @@ test('Class 7: autoPull defaults to false, --pull opts in, maybeAutoPull refuses
     const repoDir = path.join(tmp, 'repo');
     fs.mkdirSync(repoDir, { recursive: true });
     const git = (args) =>
-      spawnSync(gitBin, ['-C', repoDir, ...args], {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Test',
-          GIT_AUTHOR_EMAIL: 'test@example.com',
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.com',
-        },
-      });
+      spawnSync(
+        gitBin,
+        ['-C', repoDir, '-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', ...args],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: os.devNull,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+        }
+      );
 
     assert.strictEqual(git(['init', '-b', 'main']).status, 0);
     fs.writeFileSync(path.join(repoDir, 'README.md'), 'init\n', 'utf8');

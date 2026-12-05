@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "edgelord",
   "handle": "EdgeLord",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "kind": "universal",
   "squad": "build",
   "pipelinePriority": 60,

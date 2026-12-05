@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/red--team-IDOR%2C%20Prompt%20Injection%20%26%20Source%20DLP-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="IDOR, Prompt Injection & Source DLP">
   <img src="https://img.shields.io/badge/proof-Broken--or--Bulletproof%20%C2%B7%200%20Happy--Path%20Mocks-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="Broken-or-Bulletproof · 0 Happy-Path Mocks">
   <img src="https://img.shields.io/badge/harnesses-9%20Harnesses%20%C2%B7%20Zero%20Deps-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt="9 Harnesses · Zero Deps">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.1.10%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.10 AGPL-3.0-only"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.1.11%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.11 AGPL-3.0-only"></a>
 </p>
 
 <p align="center">
@@ -304,9 +304,9 @@ EDGELORD 3-Tier Memory (commercial/default, commercial): prefs=2/24, insights=4/
 
 ```bash
 $ node scripts/install-all.js --dry-run --harness claude,cursor
-EdgeLord Multi-Harness Installer & Updater (v0.1.10 · darwin (arm64) · DRY RUN)
+EdgeLord Multi-Harness Installer & Updater (v0.1.11 · darwin (arm64) · DRY RUN)
 ──────────────────────────────────────────────────────────────────────────────────────
-  ✓ Claude Code            : would update to v0.1.10
+  ✓ Claude Code            : would update to v0.1.11
   ○ OpenAI Codex           : skipped (not selected)
   ○ Grok CLI               : skipped (not selected)
   ○ Antigravity CLI        : skipped (not selected)
@@ -314,7 +314,7 @@ EdgeLord Multi-Harness Installer & Updater (v0.1.10 · darwin (arm64) · DRY RUN
   ○ GitHub Copilot CLI     : skipped (not selected)
   ○ Pi / Oh My Pi          : skipped (not selected)
   ○ OpenCode / Kilo        : skipped (not selected)
-  ✓ Cursor                 : would sync plugin, rules, skills, agents & hooks -> v0.1.10
+  ✓ Cursor                 : would sync plugin, rules, skills, agents & hooks -> v0.1.11
   ✓ Crew Presence Registry : would register edgelord -> ~/.config/crew/registry/personas/edgelord.json
 ──────────────────────────────────────────────────────────────────────────────────────
   Harnesses updated : 2 / 2 selected agent harnesses detected (claude, cursor)
@@ -355,7 +355,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs o
 
 | Field | Value |
 |---|---|
-| `id` / `handle` / `version` | `edgelord` / `EdgeLord` / `0.1.10` (`schemaVersion: 1`, `kind: "universal"`) |
+| `id` / `handle` / `version` | `edgelord` / `EdgeLord` / `0.1.11` (`schemaVersion: 1`, `kind: "universal"`) |
 | `squad` / `pipelinePriority` | `build` / `60` |
 | `storeFile` / `wireEnvelope` | `.edgelord.json` / `[EDGELORD-REPORT]` |
 | `alterEgos` | `ron` (`Ruckus Ron`), `ronica` (`Ruckus Ronica`) |

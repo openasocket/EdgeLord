@@ -573,10 +573,10 @@ test('zero eager full-guide prompt bloat and zero hardcoded local /Users/... pat
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  // Scan committed/text files for hardcoded local /Users/<name> or /home/<name> paths
+  // Scan committed/text files for hardcoded local /Users/<name>, /home/<name>, or C:\Users\<name> paths
   const hardcodedUsersPathRe = new RegExp('/' + 'Users/(?!\\.\\.\\.)[A-Za-z0-9._-]+');
   const hardcodedHomePathRe = new RegExp('/' + 'home/(?!\\.\\.\\.)[A-Za-z0-9._-]+');
-  const localWorkspaceSlug = 'dev-' + 'shit';
+  const hardcodedWinUsersPathRe = new RegExp('[A-Za-z]:\\\\Users\\\\(?!\\.\\.\\.)[A-Za-z0-9._-]+');
 
   const files = listCandidateTextFiles();
   assert.ok(files.length > 0, 'expected tracked text files to scan');
@@ -588,16 +588,16 @@ test('zero eager full-guide prompt bloat and zero hardcoded local /Users/... pat
       false,
       `${rel} must not contain hardcoded local /Users/<name> paths`
     );
-    assert.strictEqual(
-      content.includes(localWorkspaceSlug),
-      false,
-      `${rel} must not contain local workspace directory slug`
-    );
     if (!rel.startsWith('test/')) {
       assert.strictEqual(
         hardcodedHomePathRe.test(content),
         false,
         `${rel} must not contain hardcoded local /home/<name> paths`
+      );
+      assert.strictEqual(
+        hardcodedWinUsersPathRe.test(content),
+        false,
+        `${rel} must not contain hardcoded local Windows user paths`
       );
     }
   }

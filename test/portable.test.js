@@ -267,11 +267,12 @@ test('shared pitch across all 9-harness manifests and zero local paths', () => {
     'agents/edgelord.md',
     'agents/edgelord-redteam.md',
   ];
-  const localPathRe = new RegExp('/' + '(?:Users|home)/dr3');
+  const unixLocalPathRe = new RegExp('/' + '(?:Users|home)/(?!\\.\\.\\.)[A-Za-z0-9._-]+');
+  const winLocalPathRe = new RegExp('[A-Za-z]:\\\\Users\\\\(?!\\.\\.\\.)[A-Za-z0-9._-]+');
   for (const rel of trackedFiles) {
     const content = readText(rel);
-    assert.ok(!localPathRe.test(content), `${rel} must not contain local user home directory paths`);
-    assert.ok(!content.includes('dev-' + 'shit'), `${rel} must not contain local workspace directory names`);
+    assert.ok(!unixLocalPathRe.test(content), `${rel} must not contain local Unix user home directory paths`);
+    assert.ok(!winLocalPathRe.test(content), `${rel} must not contain local Windows user home directory paths`);
   }
 });
 
