@@ -1,0 +1,1208 @@
+#!/usr/bin/env node
+'use strict';
+// Bounded on-demand CLI entry point for EdgeLord's local Chaos & Hostile Reproducer Engine.
+// Pure Node >= 18 stdlib; zero external npm dependencies.
+// Dispatches: fuzz, race, crash-sim, openapi, toxiproxy, load.
+// Invariants:
+//   - Strict flag & subcommand validation (unknown flags/subcommands exit 2 with concise JSON error)
+//   - Default stdout JSON capped at <= 8192 UTF-8 bytes (including trailing LF)
+//   - All output sanitized through hooks/campaign.js sanitizeText / findSensitiveViolation
+//   - Raw verbose logs written atomically under .local/edgelord/ (or validated --out) ONLY when invoked
+//   - Loopback-only enforcement for openapi, toxiproxy, and load via engine/loopback-faults.js
+
+const fs = require('fs');
+const path = require('path');
+
+const {
+  assertNoAncestorSymlinks,
+  assertNotSymlinkIfExists,
+} = require('../lib/fs-safe');
+const { CATEGORIES } = require('../hooks/corpus');
+const {
+  sanitizeText,
+  findSensitiveViolation,
+} = require('../hooks/campaign');
+const {
+  MAX_SUMMARY_BYTES,
+  DEFAULT_SEED,
+  runRaceStorm,
+  runCrashRecoveryChaos,
+  runPayloadFuzz,
+  compactSummary,
+} = require('./chaos-runner');
+const {
+  ALLOWED_LOAD_TOOLS,
+  TOXIPROXY_PROFILES,
+  runSchemathesisFuzz,
+  runToxiproxyFault,
+  runLocalLoadSpike,
+} = require('./loopback-faults');
+
+const MAX_UINT32 = 0xffffffff;
+const MAX_JSON_PAYLOAD_BYTES = MAX_SUMMARY_BYTES - 1; // Reserve 1 byte for trailing LF
+const MAX_ATTR_ENTRIES = 16;
+const MAX_ATTRIBUTES_JSON_BYTES = 4096;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_TARGET_EXTS = new Set(['.js', '.cjs']);
+const ALLOWED_CATEGORIES = new Set(['all', ...Object.keys(CATEGORIES)]);
+const ALLOWED_STREAMS = new Set(['downstream', 'upstream']);
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const SAFE_CHECKS_RE = /^[A-Za-z0-9_,-]{1,256}$/;
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_CARGO_TARGET_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+
+class CliUsageError extends Error {
+  constructor(message, details = null) {
+    super(message);
+    this.name = 'CliUsageError';
+    this.exitCode = 2;
+    this.code = 'USAGE_ERROR';
+    this.details = details;
+  }
+}
+
+class CliValidationError extends Error {
+  constructor(message, details = null) {
+    super(message);
+    this.name = 'CliValidationError';
+    this.exitCode = 2;
+    this.code = 'VALIDATION_ERROR';
+    this.details = details;
+  }
+}
+
+function readPackageVersion() {
+  try {
+    const pkgPath = path.join(__dirname, '..', 'package.json');
+    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+/.test(parsed.version)) {
+      return parsed.version;
+    }
+  } catch {
+    /* ignore */
+  }
+  return '0.0.0';
+}
+
+function sanitizeBrief(raw, maxLen = 200) {
+  let cleaned = sanitizeText(String(raw == null ? '' : raw), maxLen);
+  if (findSensitiveViolation(cleaned)) {
+    cleaned = cleaned.replace(/[A-Za-z0-9+/_-]{12,}={0,2}/g, (tok) =>
+      findSensitiveViolation(tok) ? '[redacted]' : tok
+    );
+    cleaned = sanitizeText(cleaned, maxLen);
+    if (findSensitiveViolation(cleaned)) {
+      return '[redacted]';
+    }
+  }
+  return cleaned;
+}
+
+function sanitizeJsonValue(value, depth = 0) {
+  if (depth > 8) return '[truncated]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    return sanitizeBrief(value, 240);
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      const v = value[key];
+      if (v === undefined) continue;
+      out[key] = sanitizeJsonValue(v, depth + 1);
+    }
+    return out;
+  }
+  return sanitizeBrief(String(value), 120);
+}
+
+const LOOPBACK_URL_MASK_RE = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[A-Za-z0-9._~:/%-]*)?/gi;
+const LOOPBACK_ADDR_MASK_RE = /(?:\b127\.0\.0\.1(?::\d{1,5})?\b|\[::1\](?::\d{1,5})?)/g;
+
+function maskSafeLoopbackInPlan(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return value
+      .replace(LOOPBACK_URL_MASK_RE, '<loopback-url>')
+      .replace(LOOPBACK_ADDR_MASK_RE, '<loopback-addr>');
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => maskSafeLoopbackInPlan(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      out[key] = maskSafeLoopbackInPlan(value[key], depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function hasUnexpectedSensitiveLeak(obj) {
+  const inspectObj = Object.prototype.hasOwnProperty.call(obj, 'plan')
+    ? { ...obj, plan: maskSafeLoopbackInPlan(obj.plan) }
+    : obj;
+  return Boolean(findSensitiveViolation(JSON.stringify(inspectObj), inspectObj));
+}
+
+/**
+ * Serializes a JSON payload with trailing LF guaranteed <= maxBytes UTF-8 bytes
+ * and free of sensitive pattern leaks.
+ */
+function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
+  const limit = Math.max(256, Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(maxBytes) || MAX_SUMMARY_BYTES)));
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? { ...payload }
+    : { value: sanitizeBrief(String(payload), 200) };
+
+  const encode = (candidate) => `${JSON.stringify(candidate)}\n`;
+  let line = encode(obj);
+
+  if (Buffer.byteLength(line, 'utf8') > limit) {
+    obj.truncated = true;
+    // Drop optional bulky fields first if present.
+    for (const dropKey of ['plan', 'metrics', 'cleanup', 'details', 'allowedFlags', 'subcommands', 'toolVersion', 'cargoFuzz']) {
+      if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
+      if (Object.prototype.hasOwnProperty.call(obj, dropKey)) {
+        delete obj[dropKey];
+      }
+    }
+    while (Array.isArray(obj.minimalReproducers) && obj.minimalReproducers.length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
+      obj.minimalReproducers = obj.minimalReproducers.slice(0, -1);
+    }
+    for (const trimKey of ['error', 'reason', 'installHint', 'usage', 'rawLogPath']) {
+      if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
+      if (typeof obj[trimKey] === 'string' && obj[trimKey].length > 96) {
+        obj[trimKey] = sanitizeBrief(obj[trimKey], 96);
+      }
+    }
+    line = encode(obj);
+    if (Buffer.byteLength(line, 'utf8') > limit) {
+      const minimal = {
+        status: typeof obj.status === 'string' ? obj.status : 'error',
+        ...(typeof obj.id === 'string' ? { id: obj.id.slice(0, 32) } : {}),
+        ...(typeof obj.faults === 'number' ? { faults: obj.faults } : {}),
+        ...(typeof obj.vectorsFired === 'number' ? { vectorsFired: obj.vectorsFired } : {}),
+        ...(typeof obj.error === 'string' ? { error: sanitizeBrief(obj.error, 120) } : {}),
+        truncated: true,
+      };
+      line = encode(minimal);
+    }
+  }
+
+  // Final OPSEC defense-in-depth sweep across serialized JSON (preserving canonical loopback plan metadata).
+  if (hasUnexpectedSensitiveLeak(obj)) {
+    const cleaned = sanitizeJsonValue(obj);
+    line = encode(cleaned);
+    if (findSensitiveViolation(line, cleaned)) {
+      const fallback = {
+        status: typeof obj.status === 'string' ? obj.status : 'error',
+        ...(typeof obj.id === 'string' ? { id: obj.id.slice(0, 32) } : {}),
+        ...(typeof obj.faults === 'number' ? { faults: obj.faults } : {}),
+        ...(typeof obj.vectorsFired === 'number' ? { vectorsFired: obj.vectorsFired } : {}),
+        error: typeof obj.error === 'string' ? '[redacted]' : undefined,
+        truncated: true,
+      };
+      if (fallback.error === undefined) delete fallback.error;
+      line = encode(fallback);
+    }
+  }
+
+  return line;
+}
+
+function buildErrorPayload(err, context = {}) {
+  const code = (err && typeof err.code === 'string' && err.code) || 'RUNTIME_ERROR';
+  const msg = sanitizeBrief((err && err.message) || String(err || 'Unknown error'), 240);
+  const payload = {
+    status: 'error',
+    code,
+    error: msg,
+  };
+  if (context.subcommand) {
+    payload.subcommand = sanitizeBrief(context.subcommand, 48);
+  }
+  if (err && err.details && typeof err.details === 'object') {
+    for (const [k, v] of Object.entries(err.details)) {
+      if (FORBIDDEN_KEYS.has(k) || v === undefined) continue;
+      payload[k] = sanitizeJsonValue(v);
+    }
+  }
+  return payload;
+}
+
+function parseStrictUint32(raw, flagName) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new CliUsageError(`Invalid ${flagName}: expected uint32 integer (0..${MAX_UINT32})`);
+  }
+  const trimmed = raw.trim();
+  let num;
+  if (/^\d+$/.test(trimmed)) {
+    num = Number(trimmed);
+  } else if (/^0[xX][0-9a-fA-F]+$/.test(trimmed)) {
+    num = Number.parseInt(trimmed, 16);
+  } else {
+    throw new CliUsageError(`Invalid ${flagName}: expected uint32 integer (0..${MAX_UINT32})`);
+  }
+  if (!Number.isSafeInteger(num) || num < 0 || num > MAX_UINT32) {
+    throw new CliUsageError(`Out-of-range ${flagName}: expected integer in [0, ${MAX_UINT32}]`);
+  }
+  return num >>> 0;
+}
+
+function parseStrictIntRange(raw, flagName, min, max) {
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())) {
+    throw new CliUsageError(`Invalid ${flagName}: expected integer in [${min}, ${max}]`);
+  }
+  const num = Number(raw.trim());
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new CliUsageError(`Out-of-range ${flagName}: expected integer in [${min}, ${max}]`);
+  }
+  return num;
+}
+
+function parseStrictFloatRange(raw, flagName, min, max) {
+  if (typeof raw !== 'string' || !/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw.trim())) {
+    throw new CliUsageError(`Invalid ${flagName}: expected finite number in [${min}, ${max}]`);
+  }
+  const num = Number(raw.trim());
+  if (!Number.isFinite(num) || num < min || num > max) {
+    throw new CliUsageError(`Out-of-range ${flagName}: expected number in [${min}, ${max}]`);
+  }
+  return num;
+}
+
+function parseBoolLiteral(raw, flagName) {
+  const lower = String(raw).trim().toLowerCase();
+  if (lower === 'true' || lower === '1') return true;
+  if (lower === 'false' || lower === '0') return false;
+  throw new CliUsageError(`Invalid boolean value for ${flagName}: expected true or false`);
+}
+
+function parseOutFlagValue(raw, cwd) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new CliUsageError('Invalid --out: expected non-empty file path');
+  }
+  if (raw.includes('\0')) {
+    throw new CliValidationError('Refusing NUL byte in --out path');
+  }
+  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+  try {
+    assertNoAncestorSymlinks(resolved, '--out path');
+    const st = assertNotSymlinkIfExists(resolved, '--out path');
+    if (st && st.isDirectory()) {
+      throw new CliValidationError('--out path points to a directory; expected a file path');
+    }
+  } catch (err) {
+    if (err instanceof CliValidationError || err instanceof CliUsageError) throw err;
+    throw new CliValidationError(err && err.message ? err.message : String(err));
+  }
+  return raw;
+}
+
+function validateTargetModulePath(rawPath, cwd) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    throw new CliUsageError('Invalid --target: expected path to a local JS module');
+  }
+  if (rawPath.includes('\0')) {
+    throw new CliValidationError('Refusing NUL byte in --target path');
+  }
+  const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_TARGET_EXTS.has(ext)) {
+    throw new CliValidationError('Refusing --target: only .js and .cjs modules are permitted');
+  }
+  let st;
+  try {
+    assertNoAncestorSymlinks(resolved, 'target module');
+    st = assertNotSymlinkIfExists(resolved, 'target module');
+  } catch (err) {
+    throw new CliValidationError(err && err.message ? err.message : String(err));
+  }
+  if (!st) {
+    throw new CliValidationError(`Target module does not exist: ${path.basename(resolved)}`);
+  }
+  if (!st.isFile()) {
+    throw new CliValidationError(`Target module is not a regular file: ${path.basename(resolved)}`);
+  }
+  return resolved;
+}
+
+function loadTargetModule(rawPath, cwd) {
+  const resolved = validateTargetModulePath(rawPath, cwd);
+  return require(resolved);
+}
+
+function parseCategoriesFlag(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new CliUsageError(`Invalid --category: expected "all" or CSV of [${Object.keys(CATEGORIES).join(', ')}]`);
+  }
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new CliUsageError(`Invalid --category: expected "all" or CSV of [${Object.keys(CATEGORIES).join(', ')}]`);
+  }
+  for (const part of parts) {
+    if (!ALLOWED_CATEGORIES.has(part)) {
+      throw new CliUsageError(
+        `Unknown --category "${sanitizeBrief(part, 32)}": allowed [${[...ALLOWED_CATEGORIES].join(', ')}]`
+      );
+    }
+  }
+  return parts.includes('all') ? 'all' : [...new Set(parts)];
+}
+
+function parseToxiproxyAttributes(attrList, attributesJson) {
+  const hasAttrs = Array.isArray(attrList) && attrList.length > 0;
+  const hasJson = typeof attributesJson === 'string';
+  if (!hasAttrs && !hasJson) return undefined;
+
+  const merged = {};
+  if (hasJson) {
+    if (Buffer.byteLength(attributesJson, 'utf8') > MAX_ATTRIBUTES_JSON_BYTES) {
+      throw new CliUsageError(`--attributes JSON exceeds ${MAX_ATTRIBUTES_JSON_BYTES}-byte limit`);
+    }
+    // Reject forbidden keys even in raw JSON text before parsing.
+    if (/"(?:__proto__|constructor|prototype)"\s*:/.test(attributesJson)) {
+      throw new CliValidationError('Refusing unsafe key in --attributes JSON');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(attributesJson);
+    } catch {
+      throw new CliUsageError('Invalid --attributes: expected valid JSON object');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CliUsageError('Invalid --attributes: expected plain JSON object');
+    }
+    for (const key of Object.keys(parsed)) {
+      if (FORBIDDEN_KEYS.has(key)) {
+        throw new CliValidationError(`Refusing unsafe key "${key}" in --attributes`);
+      }
+      const val = parsed[key];
+      if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+        throw new CliUsageError(`Invalid --attributes.${sanitizeBrief(key, 32)}: expected non-negative integer`);
+      }
+      Object.defineProperty(merged, key, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  if (hasAttrs) {
+    if (attrList.length > MAX_ATTR_ENTRIES) {
+      throw new CliUsageError(`Too many --attr flags (max ${MAX_ATTR_ENTRIES})`);
+    }
+    for (const pair of attrList) {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx <= 0 || eqIdx === pair.length - 1) {
+        throw new CliUsageError('Invalid --attr: expected key=integer');
+      }
+      const key = pair.slice(0, eqIdx).trim();
+      const rawVal = pair.slice(eqIdx + 1).trim();
+      if (!key || FORBIDDEN_KEYS.has(key) || !/^[A-Za-z0-9_]{1,48}$/.test(key)) {
+        throw new CliValidationError(`Refusing invalid --attr key "${sanitizeBrief(key, 32)}"`);
+      }
+      if (!/^\d+$/.test(rawVal)) {
+        throw new CliUsageError(`Invalid --attr value for "${key}": expected non-negative integer`);
+      }
+      const num = Number(rawVal);
+      if (!Number.isSafeInteger(num)) {
+        throw new CliUsageError(`Out-of-range --attr value for "${key}"`);
+      }
+      Object.defineProperty(merged, key, {
+        value: num,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  return merged;
+}
+
+function resolveDefaultDryRunSchema(cwd) {
+  const candidates = [
+    path.join(cwd, 'openapi.yaml'),
+    path.join(cwd, 'openapi.yml'),
+    path.join(cwd, 'openapi.json'),
+    path.join(cwd, 'SPEC.md'),
+    path.join(__dirname, '..', 'SPEC.md'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const st = fs.lstatSync(candidate);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        return candidate;
+      }
+    } catch {
+      /* continue */
+    }
+  }
+  return null;
+}
+
+// Subcommand flag registries: each flag specifies { type: 'boolean'|'string'|'repeatable', key }
+function buildFlagMap(entries) {
+  const map = new Map();
+  for (const [flag, spec] of entries) {
+    map.set(flag, Object.freeze(spec));
+  }
+  return map;
+}
+
+const COMMON_FLAGS = [
+  ['--out', { type: 'string', key: 'out' }],
+  ['--json', { type: 'boolean', key: 'json' }],
+  ['--help', { type: 'boolean', key: 'help' }],
+  ['-h', { type: 'boolean', key: 'help' }],
+];
+
+const SUBCOMMAND_SPECS = new Map([
+  ['fuzz', {
+    summary: 'Run seeded hostile payload fuzzing with delta-debugging fault shrinking',
+    usage: 'edgelord-chaos fuzz [--target <module.js>] [--category <all|csv>] [--seed <uint32>] [--shrink|--no-shrink] [--shrink-steps <1..4096>] [--cargo-fuzz-target <name>] [--cargo-fuzz-runs <int>] [--dry-run] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--target', { type: 'string', key: 'target' }],
+      ['--category', { type: 'string', key: 'category' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+      ['--shrink', { type: 'boolean', key: 'shrink' }],
+      ['--no-shrink', { type: 'boolean', key: 'noShrink' }],
+      ['--shrink-steps', { type: 'string', key: 'shrinkSteps' }],
+      ['--cargo-fuzz-target', { type: 'string', key: 'cargoFuzzTarget' }],
+      ['--cargo-fuzz-runs', { type: 'string', key: 'cargoFuzzRuns' }],
+      ['--dry-run', { type: 'boolean', key: 'dryRun' }],
+    ]),
+  }],
+  ['race', {
+    summary: 'Run concurrent TOCTOU race storm & retry-storm amplification harness',
+    usage: 'edgelord-chaos race [--target <module.js>] [--concurrency <1..500>] [--retries <1..20>] [--seed <uint32>] [--jitter-ms <0..50>] [--allow-rejections] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--target', { type: 'string', key: 'target' }],
+      ['--concurrency', { type: 'string', key: 'concurrency' }],
+      ['--retries', { type: 'string', key: 'retries' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+      ['--jitter-ms', { type: 'string', key: 'jitterMs' }],
+      ['--allow-rejections', { type: 'boolean', key: 'allowRejections' }],
+    ]),
+  }],
+  ['crash-sim', {
+    summary: 'Simulate mid-write truncations, corruption, stale .tmp/.lock files, and 3x replay idempotency',
+    usage: 'edgelord-chaos crash-sim [--target <module.js>] [--seed <uint32>] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--target', { type: 'string', key: 'target' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+    ]),
+  }],
+  ['openapi', {
+    summary: 'Run loopback-only OpenAPI property fuzzing via schemathesis',
+    usage: 'edgelord-chaos openapi --schema <path> --base-url <loopback-url> [--max-examples <1..10000>] [--checks <csv>] [--timeout-ms <ms>] [--seed <uint32>] [--dry-run] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--schema', { type: 'string', key: 'schema' }],
+      ['--base-url', { type: 'string', key: 'baseUrl' }],
+      ['--url', { type: 'string', key: 'url' }],
+      ['--max-examples', { type: 'string', key: 'maxExamples' }],
+      ['--checks', { type: 'string', key: 'checks' }],
+      ['--timeout-ms', { type: 'string', key: 'timeoutMs' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+      ['--dry-run', { type: 'boolean', key: 'dryRun' }],
+    ]),
+  }],
+  ['toxiproxy', {
+    summary: 'Inject deterministic loopback Toxiproxy fault profiles with guaranteed cleanup',
+    usage: 'edgelord-chaos toxiproxy [--toxic <profile>] [--listen <loopback:port>] [--upstream <loopback:port>] [--admin-url <loopback-url>] [--proxy-name <id>] [--toxic-name <id>] [--stream <downstream|upstream>] [--toxicity <0..1>] [--attr <k=v>] [--attributes <json>] [--timeout-ms <ms>] [--seed <uint32>] [--dry-run] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--toxic', { type: 'string', key: 'toxic' }],
+      ['--listen', { type: 'string', key: 'listen' }],
+      ['--upstream', { type: 'string', key: 'upstream' }],
+      ['--admin-url', { type: 'string', key: 'adminUrl' }],
+      ['--proxy-name', { type: 'string', key: 'proxyName' }],
+      ['--toxic-name', { type: 'string', key: 'toxicName' }],
+      ['--stream', { type: 'string', key: 'stream' }],
+      ['--toxicity', { type: 'string', key: 'toxicity' }],
+      ['--attr', { type: 'repeatable', key: 'attr' }],
+      ['--attributes', { type: 'string', key: 'attributes' }],
+      ['--timeout-ms', { type: 'string', key: 'timeoutMs' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+      ['--dry-run', { type: 'boolean', key: 'dryRun' }],
+    ]),
+  }],
+  ['load', {
+    summary: 'Run loopback-only k6 or vegeta local load spikes',
+    usage: 'edgelord-chaos load [--tool <k6|vegeta>] --url <loopback-url> [--rps <1..10000>] [--duration <1..300>] [--method <verb>] [--timeout-ms <ms>] [--seed <uint32>] [--dry-run] [--out <path>] [--json]',
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--tool', { type: 'string', key: 'tool' }],
+      ['--url', { type: 'string', key: 'url' }],
+      ['--target-url', { type: 'string', key: 'targetUrl' }],
+      ['--rps', { type: 'string', key: 'rps' }],
+      ['--duration', { type: 'string', key: 'duration' }],
+      ['--duration-sec', { type: 'string', key: 'durationSec' }],
+      ['--method', { type: 'string', key: 'method' }],
+      ['--timeout-ms', { type: 'string', key: 'timeoutMs' }],
+      ['--seed', { type: 'string', key: 'seed' }],
+      ['--dry-run', { type: 'boolean', key: 'dryRun' }],
+    ]),
+  }],
+]);
+
+const SUBCOMMAND_NAMES = Object.freeze([...SUBCOMMAND_SPECS.keys()]);
+
+/**
+ * Strictly parses argv for a single subcommand, rejecting unknown flags,
+ * missing values, unexpected positional arguments, and NUL bytes.
+ */
+function parseSubcommandArgs(subcommand, args) {
+  const spec = SUBCOMMAND_SPECS.get(subcommand);
+  if (!spec) {
+    throw new CliUsageError(`Unknown subcommand: ${sanitizeBrief(subcommand, 48)}`, {
+      subcommands: SUBCOMMAND_NAMES,
+    });
+  }
+
+  const parsed = Object.create(null);
+  const allowedFlags = [...spec.flags.keys()];
+
+  for (let i = 0; i < args.length; i++) {
+    const rawToken = args[i];
+    if (typeof rawToken !== 'string' || rawToken.includes('\0')) {
+      throw new CliValidationError('Refusing NUL byte or non-string CLI argument');
+    }
+    if (rawToken === '--') {
+      throw new CliUsageError(`Unexpected "--" separator for subcommand "${subcommand}"`, {
+        subcommand,
+        allowedFlags,
+      });
+    }
+    if (!rawToken.startsWith('-')) {
+      throw new CliUsageError(
+        `Unexpected positional argument "${sanitizeBrief(rawToken, 48)}" for subcommand "${subcommand}"`,
+        { subcommand, allowedFlags }
+      );
+    }
+
+    let flagName = rawToken;
+    let inlineValue = null;
+    let hasInline = false;
+    if (rawToken.startsWith('--')) {
+      const eqIdx = rawToken.indexOf('=');
+      if (eqIdx !== -1) {
+        flagName = rawToken.slice(0, eqIdx);
+        inlineValue = rawToken.slice(eqIdx + 1);
+        hasInline = true;
+      }
+    }
+
+    const flagSpec = spec.flags.get(flagName);
+    if (!flagSpec) {
+      throw new CliUsageError(`Unknown flag "${sanitizeBrief(flagName, 48)}" for subcommand "${subcommand}"`, {
+        subcommand,
+        allowedFlags,
+      });
+    }
+
+    if (flagSpec.type === 'boolean') {
+      parsed[flagSpec.key] = hasInline ? parseBoolLiteral(inlineValue, flagName) : true;
+      continue;
+    }
+
+    let value;
+    if (hasInline) {
+      value = inlineValue;
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || typeof next !== 'string') {
+        throw new CliUsageError(`Missing value for flag ${flagName}`, { subcommand });
+      }
+      if (next.includes('\0')) {
+        throw new CliValidationError(`Refusing NUL byte in value for ${flagName}`);
+      }
+      // Prevent flag-as-value confusion (e.g., `--seed --json`)
+      if (next === '-' || next.startsWith('--') || next === '-h' || next === '-v') {
+        throw new CliUsageError(`Missing value for flag ${flagName}`, { subcommand });
+      }
+      value = next;
+      i += 1;
+    }
+
+    if (flagSpec.type === 'repeatable') {
+      if (!Array.isArray(parsed[flagSpec.key])) {
+        parsed[flagSpec.key] = [];
+      }
+      parsed[flagSpec.key].push(value);
+    } else {
+      parsed[flagSpec.key] = value;
+    }
+  }
+
+  return parsed;
+}
+
+function formatRootHelpText() {
+  const version = readPackageVersion();
+  const lines = [
+    `edgelord-chaos v${version} — EdgeLord Deterministic Chaos & Hostile Reproducer CLI`,
+    '',
+    'Usage:',
+    '  node engine/cli.js <subcommand> [options]',
+    '  edgelord-chaos <subcommand> [options]',
+    '',
+    'Subcommands:',
+    '  fuzz       Hostile payload fuzzing (5-rung corpus + ddmin shrinking)',
+    '  race       Concurrent TOCTOU race storm & retry-storm runner',
+    '  crash-sim  Mid-write truncation, stale .tmp/.lock & 3x replay idempotency chaos',
+    '  openapi    Loopback-only OpenAPI property fuzzing (schemathesis)',
+    '  toxiproxy  Loopback-only network fault injection profiles (toxiproxy-cli)',
+    '  load       Loopback-only load spikes (k6 / vegeta)',
+    '',
+    'Global Options:',
+    '  -h, --help      Show usage (pass after a subcommand for subcommand options)',
+    '  -v, --version   Show CLI version',
+    '  --json          Emit compact JSON summary (default output, <= 8192 UTF-8 bytes)',
+    '  --out <path>    Write full raw JSON log to explicit path (default: .local/edgelord/)',
+    '',
+    'Invariants:',
+    '  - Stdout JSON is strictly capped at <= 8192 UTF-8 bytes and OPSEC-sanitized.',
+    '  - Raw logs are written atomically (O_NOFOLLOW) under .local/edgelord/ only on execution.',
+    '  - Network adapters accept ONLY loopback targets (127.0.0.1, ::1, [::1], localhost).',
+    '  - Unknown subcommands or flags exit 2 with a concise JSON error on stderr.',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+function formatSubcommandHelpText(subcommand) {
+  const spec = SUBCOMMAND_SPECS.get(subcommand);
+  const lines = [
+    `edgelord-chaos ${subcommand} — ${spec.summary}`,
+    '',
+    'Usage:',
+    `  ${spec.usage}`,
+    '',
+    'Allowed Flags:',
+    `  ${[...spec.flags.keys()].join(', ')}`,
+    '',
+  ];
+  return lines.join('\n');
+}
+
+async function handleFuzz(opts, ctx) {
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  if (opts.shrink === true && opts.noShrink === true) {
+    throw new CliUsageError('Conflicting flags: --shrink and --no-shrink cannot both be set');
+  }
+  const shrink = opts.noShrink === true ? false : (opts.shrink !== undefined ? Boolean(opts.shrink) : true);
+  const shrinkMaxSteps = opts.shrinkSteps !== undefined
+    ? parseStrictIntRange(opts.shrinkSteps, '--shrink-steps', 1, 4096)
+    : undefined;
+  const categories = opts.category !== undefined ? parseCategoriesFlag(opts.category) : 'all';
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  let cargoFuzzTarget;
+  if (opts.cargoFuzzTarget !== undefined) {
+    const trimmed = opts.cargoFuzzTarget.trim();
+    if (!SAFE_CARGO_TARGET_RE.test(trimmed)) {
+      throw new CliValidationError('Invalid --cargo-fuzz-target: must match [A-Za-z0-9_.-]{1,128}');
+    }
+    cargoFuzzTarget = trimmed;
+  }
+  const cargoFuzzRuns = opts.cargoFuzzRuns !== undefined
+    ? parseStrictIntRange(opts.cargoFuzzRuns, '--cargo-fuzz-runs', 1, 1000000)
+    : undefined;
+
+  let targetOpts = {};
+  if (opts.target !== undefined) {
+    const mod = loadTargetModule(opts.target, ctx.cwd);
+    if (typeof mod === 'function') {
+      targetOpts = { targetFn: mod };
+    } else if (mod && typeof mod === 'object') {
+      const fn = mod.targetFn || mod.validate || mod.check || mod.parse || mod.handle || mod.default;
+      if (typeof fn !== 'function') {
+        throw new CliValidationError(
+          'Target module for fuzz must export a function or { targetFn | validate | check | parse | handle }'
+        );
+      }
+      targetOpts = {
+        targetFn: fn,
+        ...(typeof mod.isFault === 'function' ? { isFault: mod.isFault } : {}),
+        ...(typeof mod.isBreach === 'function' ? { isBreach: mod.isBreach } : {}),
+        ...(typeof mod.isBlocked === 'function' ? { isBlocked: mod.isBlocked } : {}),
+        ...(typeof mod.createSymlinks === 'boolean' ? { createSymlinks: mod.createSymlinks } : {}),
+        ...(Array.isArray(mod.externalVectors) ? { externalVectors: mod.externalVectors } : {}),
+      };
+    } else {
+      throw new CliValidationError('Target module for fuzz must export a function or object');
+    }
+  }
+
+  const rawReport = await runPayloadFuzz({
+    ...targetOpts,
+    categories,
+    seed,
+    shrink,
+    ...(shrinkMaxSteps !== undefined ? { shrinkMaxSteps } : {}),
+    ...(cargoFuzzTarget ? { cargoFuzzTarget, cargoFuzzRuns, dryRun: Boolean(opts.dryRun) } : {}),
+    cwd: ctx.cwd,
+    env: ctx.env,
+  });
+
+  return compactSummary(rawReport, {
+    cwd: ctx.cwd,
+    outPath,
+    maxBytes: MAX_JSON_PAYLOAD_BYTES,
+  });
+}
+
+async function handleRace(opts, ctx) {
+  const concurrency = opts.concurrency !== undefined
+    ? parseStrictIntRange(opts.concurrency, '--concurrency', 1, 500)
+    : 12;
+  const retries = opts.retries !== undefined
+    ? parseStrictIntRange(opts.retries, '--retries', 1, 20)
+    : 3;
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  const toctouJitterMs = opts.jitterMs !== undefined
+    ? parseStrictIntRange(opts.jitterMs, '--jitter-ms', 0, 50)
+    : 0;
+  const allowRejections = Boolean(opts.allowRejections);
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  let targetOpts = {};
+  if (opts.target !== undefined) {
+    const mod = loadTargetModule(opts.target, ctx.cwd);
+    if (typeof mod === 'function') {
+      targetOpts = { taskFn: mod };
+    } else if (mod && typeof mod === 'object') {
+      const fn = mod.taskFn || mod.task || mod.run || mod.default;
+      if (typeof fn !== 'function') {
+        throw new CliValidationError('Target module for race must export a function or { taskFn, invariantFn? }');
+      }
+      targetOpts = {
+        taskFn: fn,
+        ...(typeof mod.invariantFn === 'function' ? { invariantFn: mod.invariantFn } : {}),
+        ...(typeof mod.invariant === 'function' ? { invariantFn: mod.invariant } : {}),
+        ...(typeof mod.checkInvariant === 'function' ? { invariantFn: mod.checkInvariant } : {}),
+      };
+    } else {
+      throw new CliValidationError('Target module for race must export a function or object');
+    }
+  }
+
+  const rawReport = await runRaceStorm({
+    ...targetOpts,
+    concurrency,
+    retries,
+    seed,
+    toctouJitterMs,
+    allowRejections,
+  });
+
+  return compactSummary(rawReport, {
+    cwd: ctx.cwd,
+    outPath,
+    maxBytes: MAX_JSON_PAYLOAD_BYTES,
+  });
+}
+
+async function handleCrashSim(opts, ctx) {
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  let targetOpts = {};
+  if (opts.target !== undefined) {
+    const mod = loadTargetModule(opts.target, ctx.cwd);
+    if (typeof mod === 'function') {
+      targetOpts = { readerFn: mod };
+    } else if (mod && typeof mod === 'object') {
+      const fnKeys = ['readerFn', 'reader', 'parseFile', 'lockRecoveryFn', 'lockHandler', 'replayFn', 'applyEventFn', 'writerFn'];
+      const hasCallable = fnKeys.some((k) => typeof mod[k] === 'function');
+      if (!hasCallable) {
+        throw new CliValidationError(
+          'Target module for crash-sim must export a reader function or { readerFn?, lockRecoveryFn?, replayFn?, writerFn? }'
+        );
+      }
+      targetOpts = {
+        ...(typeof mod.readerFn === 'function' ? { readerFn: mod.readerFn } : {}),
+        ...(typeof mod.reader === 'function' ? { reader: mod.reader } : {}),
+        ...(typeof mod.parseFile === 'function' ? { parseFile: mod.parseFile } : {}),
+        ...(typeof mod.lockRecoveryFn === 'function' ? { lockRecoveryFn: mod.lockRecoveryFn } : {}),
+        ...(typeof mod.lockHandler === 'function' ? { lockHandler: mod.lockHandler } : {}),
+        ...(typeof mod.replayFn === 'function' ? { replayFn: mod.replayFn } : {}),
+        ...(typeof mod.applyEventFn === 'function' ? { applyEventFn: mod.applyEventFn } : {}),
+        ...(typeof mod.writerFn === 'function' ? { writerFn: mod.writerFn } : {}),
+        ...(typeof mod.stateFn === 'function' ? { stateFn: mod.stateFn } : {}),
+        ...(typeof mod.isReaderFailClosed === 'function' ? { isReaderFailClosed: mod.isReaderFailClosed } : {}),
+        ...(mod.samplePayload !== undefined ? { samplePayload: mod.samplePayload } : {}),
+      };
+    } else {
+      throw new CliValidationError('Target module for crash-sim must export a function or object');
+    }
+  }
+
+  const rawReport = await runCrashRecoveryChaos({
+    ...targetOpts,
+    seed,
+  });
+
+  return compactSummary(rawReport, {
+    cwd: ctx.cwd,
+    outPath,
+    maxBytes: MAX_JSON_PAYLOAD_BYTES,
+  });
+}
+
+async function handleOpenapi(opts, ctx) {
+  if (opts.baseUrl !== undefined && opts.url !== undefined && opts.baseUrl !== opts.url) {
+    throw new CliUsageError('Conflicting flags: --base-url and --url cannot disagree');
+  }
+  const dryRun = Boolean(opts.dryRun);
+  let baseUrl = opts.baseUrl !== undefined ? opts.baseUrl : opts.url;
+  let schemaPath = opts.schema;
+
+  if (baseUrl === undefined) {
+    if (dryRun) {
+      baseUrl = 'http://127.0.0.1:8080';
+    } else {
+      throw new CliUsageError('Missing required flag --base-url for openapi');
+    }
+  }
+  if (schemaPath === undefined) {
+    if (dryRun) {
+      schemaPath = resolveDefaultDryRunSchema(ctx.cwd);
+      if (!schemaPath) {
+        throw new CliUsageError('Missing required flag --schema for openapi');
+      }
+    } else {
+      throw new CliUsageError('Missing required flag --schema for openapi');
+    }
+  }
+
+  const maxExamples = opts.maxExamples !== undefined
+    ? parseStrictIntRange(opts.maxExamples, '--max-examples', 1, 10000)
+    : undefined;
+  const timeoutMs = opts.timeoutMs !== undefined
+    ? parseStrictIntRange(opts.timeoutMs, '--timeout-ms', 1000, 600000)
+    : undefined;
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  if (opts.checks !== undefined && !SAFE_CHECKS_RE.test(opts.checks.trim())) {
+    throw new CliValidationError('Invalid --checks specification');
+  }
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  try {
+    return await runSchemathesisFuzz({
+      schemaPath,
+      baseUrl,
+      ...(maxExamples !== undefined ? { maxExamples } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(opts.checks !== undefined ? { checks: opts.checks.trim() } : {}),
+      seed,
+      dryRun,
+      outPath,
+      cwd: ctx.cwd,
+      env: ctx.env,
+      maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    });
+  } catch (err) {
+    throw new CliValidationError(err && err.message ? err.message : String(err));
+  }
+}
+
+async function handleToxiproxy(opts, ctx) {
+  const dryRun = Boolean(opts.dryRun);
+  const toxicType = opts.toxic !== undefined ? opts.toxic.trim().toLowerCase() : 'latency';
+  if (!Object.prototype.hasOwnProperty.call(TOXIPROXY_PROFILES, toxicType)) {
+    throw new CliValidationError(
+      `Unsupported --toxic "${sanitizeBrief(toxicType, 32)}": allowed [${Object.keys(TOXIPROXY_PROFILES).join(', ')}]`
+    );
+  }
+  if (opts.proxyName !== undefined && !SAFE_IDENTIFIER_RE.test(opts.proxyName)) {
+    throw new CliValidationError('Invalid --proxy-name identifier');
+  }
+  if (opts.toxicName !== undefined && !SAFE_IDENTIFIER_RE.test(opts.toxicName)) {
+    throw new CliValidationError('Invalid --toxic-name identifier');
+  }
+  const stream = opts.stream !== undefined ? opts.stream.trim().toLowerCase() : 'downstream';
+  if (!ALLOWED_STREAMS.has(stream)) {
+    throw new CliValidationError('Invalid --stream: expected downstream or upstream');
+  }
+  const toxicity = opts.toxicity !== undefined
+    ? parseStrictFloatRange(opts.toxicity, '--toxicity', 0, 1)
+    : undefined;
+  const timeoutMs = opts.timeoutMs !== undefined
+    ? parseStrictIntRange(opts.timeoutMs, '--timeout-ms', 1000, 120000)
+    : undefined;
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  const attributes = parseToxiproxyAttributes(opts.attr, opts.attributes);
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  try {
+    return await runToxiproxyFault({
+      ...(opts.adminUrl !== undefined ? { adminUrl: opts.adminUrl } : {}),
+      ...(opts.listen !== undefined ? { listenAddr: opts.listen } : {}),
+      ...(opts.upstream !== undefined ? { upstreamAddr: opts.upstream } : {}),
+      ...(opts.proxyName !== undefined ? { proxyName: opts.proxyName } : {}),
+      ...(opts.toxicName !== undefined ? { toxicName: opts.toxicName } : {}),
+      toxicType,
+      stream,
+      ...(toxicity !== undefined ? { toxicity } : {}),
+      ...(attributes !== undefined ? { attributes } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      seed,
+      dryRun,
+      outPath,
+      cwd: ctx.cwd,
+      env: ctx.env,
+      maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    });
+  } catch (err) {
+    throw new CliValidationError(err && err.message ? err.message : String(err));
+  }
+}
+
+async function handleLoad(opts, ctx) {
+  if (opts.url !== undefined && opts.targetUrl !== undefined && opts.url !== opts.targetUrl) {
+    throw new CliUsageError('Conflicting flags: --url and --target-url cannot disagree');
+  }
+  if (opts.duration !== undefined && opts.durationSec !== undefined && opts.duration !== opts.durationSec) {
+    throw new CliUsageError('Conflicting flags: --duration and --duration-sec cannot disagree');
+  }
+  const dryRun = Boolean(opts.dryRun);
+  const tool = opts.tool !== undefined ? opts.tool.trim().toLowerCase() : 'k6';
+  if (!ALLOWED_LOAD_TOOLS.has(tool)) {
+    throw new CliValidationError(`Unsupported --tool "${sanitizeBrief(tool, 32)}": expected k6 or vegeta`);
+  }
+
+  let targetUrl = opts.url !== undefined ? opts.url : opts.targetUrl;
+  if (targetUrl === undefined) {
+    if (dryRun) {
+      targetUrl = 'http://127.0.0.1:8080';
+    } else {
+      throw new CliUsageError('Missing required flag --url for load');
+    }
+  }
+
+  const rps = opts.rps !== undefined ? parseStrictIntRange(opts.rps, '--rps', 1, 10000) : undefined;
+  const rawDuration = opts.duration !== undefined ? opts.duration : opts.durationSec;
+  const durationSec = rawDuration !== undefined
+    ? parseStrictIntRange(rawDuration, '--duration', 1, 300)
+    : undefined;
+  const method = opts.method !== undefined ? opts.method.trim().toUpperCase() : 'GET';
+  if (!ALLOWED_HTTP_METHODS.has(method)) {
+    throw new CliValidationError(`Unsupported --method "${sanitizeBrief(method, 16)}"`);
+  }
+  const timeoutMs = opts.timeoutMs !== undefined
+    ? parseStrictIntRange(opts.timeoutMs, '--timeout-ms', 1000, 600000)
+    : undefined;
+  const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  try {
+    return await runLocalLoadSpike({
+      tool,
+      targetUrl,
+      ...(rps !== undefined ? { rps } : {}),
+      ...(durationSec !== undefined ? { durationSec } : {}),
+      method,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      seed,
+      dryRun,
+      outPath,
+      cwd: ctx.cwd,
+      env: ctx.env,
+      maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    });
+  } catch (err) {
+    throw new CliValidationError(err && err.message ? err.message : String(err));
+  }
+}
+
+const SUBCOMMAND_HANDLERS = new Map([
+  ['fuzz', handleFuzz],
+  ['race', handleRace],
+  ['crash-sim', handleCrashSim],
+  ['openapi', handleOpenapi],
+  ['toxiproxy', handleToxiproxy],
+  ['load', handleLoad],
+]);
+
+/**
+ * Executes the EdgeLord CLI with explicit argv and context, returning { exitCode, stdout, stderr, summary }.
+ * Never mutates process.exit directly so callers and tests can run in-process or via subprocess.
+ */
+async function runCli(argv = [], options = {}) {
+  const args = Array.isArray(argv) ? argv : [];
+  const cwd = path.resolve(options.cwd || process.cwd());
+  const env = options.env || process.env;
+
+  for (const arg of args) {
+    if (typeof arg !== 'string' || arg.includes('\0')) {
+      const errObj = buildErrorPayload(new CliValidationError('Refusing NUL byte or non-string CLI argument'));
+      return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+    }
+  }
+
+  if (args.length === 0) {
+    const errObj = buildErrorPayload(
+      new CliUsageError('Missing subcommand. Run with --help for usage.', {
+        subcommands: SUBCOMMAND_NAMES,
+      })
+    );
+    return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+  }
+
+  const first = args[0];
+
+  // Global --help / -h
+  if (first === '--help' || first === '-h') {
+    const rest = args.slice(1);
+    let wantsJson = false;
+    for (const tok of rest) {
+      if (tok === '--json') {
+        wantsJson = true;
+      } else {
+        const errObj = buildErrorPayload(
+          new CliUsageError(`Unknown flag "${sanitizeBrief(tok, 48)}" alongside ${first}`)
+        );
+        return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+      }
+    }
+    if (wantsJson) {
+      const helpPayload = {
+        name: 'edgelord-chaos',
+        version: readPackageVersion(),
+        subcommands: SUBCOMMAND_NAMES,
+        maxSummaryBytes: MAX_SUMMARY_BYTES,
+      };
+      return { exitCode: 0, stdout: serializeBoundedJson(helpPayload), stderr: '', summary: helpPayload };
+    }
+    return { exitCode: 0, stdout: formatRootHelpText(), stderr: '', summary: null };
+  }
+
+  // Global --version / -v
+  if (first === '--version' || first === '-v') {
+    const rest = args.slice(1);
+    let wantsJson = false;
+    for (const tok of rest) {
+      if (tok === '--json') {
+        wantsJson = true;
+      } else {
+        const errObj = buildErrorPayload(
+          new CliUsageError(`Unknown flag "${sanitizeBrief(tok, 48)}" alongside ${first}`)
+        );
+        return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+      }
+    }
+    const version = readPackageVersion();
+    if (wantsJson) {
+      const payload = { name: 'edgelord-chaos', version };
+      return { exitCode: 0, stdout: serializeBoundedJson(payload), stderr: '', summary: payload };
+    }
+    return { exitCode: 0, stdout: `edgelord-chaos ${version}\n`, stderr: '', summary: null };
+  }
+
+  // Unknown leading flag before subcommand
+  if (first.startsWith('-')) {
+    const errObj = buildErrorPayload(
+      new CliUsageError(`Unknown global flag: ${sanitizeBrief(first, 48)}`, {
+        subcommands: SUBCOMMAND_NAMES,
+      })
+    );
+    return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+  }
+
+  // Subcommand lookup via Map (immune to Object.prototype keys like __proto__/constructor/toString)
+  const handler = SUBCOMMAND_HANDLERS.get(first);
+  if (!handler) {
+    const errObj = buildErrorPayload(
+      new CliUsageError(`Unknown subcommand: ${sanitizeBrief(first, 48)}`, {
+        subcommands: SUBCOMMAND_NAMES,
+      })
+    );
+    return { exitCode: 2, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+  }
+
+  let parsedOpts;
+  try {
+    parsedOpts = parseSubcommandArgs(first, args.slice(1));
+  } catch (err) {
+    const errObj = buildErrorPayload(err, { subcommand: first });
+    const code = err && typeof err.exitCode === 'number' ? err.exitCode : 2;
+    return { exitCode: code, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+  }
+
+  if (parsedOpts.help === true) {
+    if (parsedOpts.json === true) {
+      const spec = SUBCOMMAND_SPECS.get(first);
+      const helpPayload = {
+        subcommand: first,
+        summary: spec.summary,
+        usage: spec.usage,
+        allowedFlags: [...spec.flags.keys()],
+      };
+      return { exitCode: 0, stdout: serializeBoundedJson(helpPayload), stderr: '', summary: helpPayload };
+    }
+    return { exitCode: 0, stdout: formatSubcommandHelpText(first), stderr: '', summary: null };
+  }
+
+  try {
+    const summary = await handler(parsedOpts, { cwd, env });
+    const stdout = serializeBoundedJson(summary, MAX_SUMMARY_BYTES);
+    const exitCode = summary && summary.status === 'FAULT' ? 1 : 0;
+    return { exitCode, stdout, stderr: '', summary };
+  } catch (err) {
+    const exitCode = err && typeof err.exitCode === 'number' ? err.exitCode : 1;
+    const errObj = buildErrorPayload(err, { subcommand: first });
+    return { exitCode, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
+  }
+}
+
+async function main() {
+  const result = await runCli(process.argv.slice(2), {
+    cwd: process.cwd(),
+    env: process.env,
+  });
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  process.exitCode = result.exitCode;
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    const errObj = buildErrorPayload(err);
+    process.stderr.write(serializeBoundedJson(errObj));
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  MAX_SUMMARY_BYTES,
+  SUBCOMMAND_NAMES,
+  CliUsageError,
+  CliValidationError,
+  parseSubcommandArgs,
+  serializeBoundedJson,
+  runCli,
+};
