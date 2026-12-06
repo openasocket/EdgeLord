@@ -47,7 +47,7 @@ const CODE_SINK_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|html?|vue|svelte)$/i;
 const DYNAMIC_INNER_HTML_RE = /\.(?:innerHTML|outerHTML)\s*(?:\+=|=(?!=))\s*([^\n;]+)/g;
 const EMPTY_STRING_RHS_RE = /^(?:''|""|``)\s*(?:[;,)}\]]|$)/;
 
-const GENERIC_SECRET = /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*["'`]([^"'`\s]{12,})["'`]/i;
+const GENERIC_SECRET = /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*["'`]([^"'`\s]{12,})["'`]/gi;
 const PLACEHOLDER = /(example|changeme|change_me|dummy|placeholder|your[_-]|xxxx|\*\*\*\*|<[^>]+>|\$\{|process\.env|os\.environ|getenv|test|fake|redacted|hostile|payload)/i;
 
 const UNSAFE_CODE = [
@@ -562,8 +562,16 @@ function findSecret(text, level) {
   }
   // EL-04: GENERIC_SECRET active at default `full` level (and `paranoid`)
   if (!level || level === 'full' || level === 'paranoid') {
-    const m = GENERIC_SECRET.exec(text);
-    if (m && !PLACEHOLDER.test(m[1])) return { kind: 'credential assigned a literal value', line: lineOf(text, m.index) };
+    GENERIC_SECRET.lastIndex = 0;
+    let m;
+    while ((m = GENERIC_SECRET.exec(text)) !== null) {
+      if (!PLACEHOLDER.test(m[1])) {
+        const idx = m.index;
+        GENERIC_SECRET.lastIndex = 0;
+        return { kind: 'credential assigned a literal value', line: lineOf(text, idx) };
+      }
+    }
+    GENERIC_SECRET.lastIndex = 0;
   }
   return null;
 }
@@ -593,6 +601,27 @@ function isKnownCardIin(digits) {
   if (/^(?:6011|65|64[4-9])/.test(digits) && len === 16) return true;
   if (/^35(?:2[89]|[3-8]\d)/.test(digits) && len === 16) return true;
   if (/^(?:30[0-5]|36|38)/.test(digits) && (len === 14 || len === 16)) return true;
+  return false;
+}
+
+const PATH_SSN_RE = /(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)/;
+const PATH_PAN_CANDIDATE_RE = /(?<!\d)([2-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?|3\d{3}[ -]?\d{6}[ -]?\d{4,5})(?!\d)/g;
+
+// Checks path/filename/flag strings where '-' or '.' delimiters adjoin an SSN or Luhn-valid PAN.
+function hasPathDlpViolation(rawPath) {
+  const s = String(rawPath || '');
+  if (!s) return false;
+  if (PATH_SSN_RE.test(s)) return true;
+  PATH_PAN_CANDIDATE_RE.lastIndex = 0;
+  let m;
+  while ((m = PATH_PAN_CANDIDATE_RE.exec(s)) !== null) {
+    const digits = m[1].replace(/[ -]/g, '');
+    if (isKnownCardIin(digits) && isLuhnValid(digits)) {
+      PATH_PAN_CANDIDATE_RE.lastIndex = 0;
+      return true;
+    }
+  }
+  PATH_PAN_CANDIDATE_RE.lastIndex = 0;
   return false;
 }
 
@@ -626,11 +655,201 @@ function findSourceDlpViolation(text) {
   return null;
 }
 
+const REGEX_PREV_CHAR_RE = /[=(,[!&|?:;{}\n~^+\-*%<>]/;
+const REGEX_PREV_KW_RE = /\b(?:return|case|throw|in|of|typeof|void|delete|new|else|do|yield|await)$/;
+
 function stripCommentsPreserveLines(text) {
-  return String(text || '')
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, (m, p1) => p1 + ' '.repeat(m.length - p1.length));
+  const src = String(text || '');
+  const len = src.length;
+  const out = [];
+  let i = 0;
+  let state = 'code'; // 'code' | 'sq' | 'dq' | 'tpl' | 'regex' | 'line' | 'block' | 'html'
+  let inRegexClass = false;
+  const tplBraceStack = []; // brace depth inside active ${...} template expressions
+  let lastNonWsChar = '';
+  let lastIdent = '';
+
+  const recordCodeChar = (ch) => {
+    if (ch === ' ' || ch === '\t' || ch === '\r') return;
+    if (ch === '\n') {
+      lastNonWsChar = '\n';
+      lastIdent = '';
+      return;
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      lastIdent = (lastIdent + ch).slice(-16);
+    } else {
+      lastIdent = '';
+    }
+    lastNonWsChar = ch;
+  };
+
+  while (i < len) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    if (state === 'code') {
+      if (ch === '{' && tplBraceStack.length > 0) {
+        tplBraceStack[tplBraceStack.length - 1] += 1;
+        out.push(ch);
+        recordCodeChar(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === '}' && tplBraceStack.length > 0) {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          state = 'tpl';
+          out.push(ch);
+          i += 1;
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1] -= 1;
+        out.push(ch);
+        recordCodeChar(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        state = ch === "'" ? 'sq' : ch === '"' ? 'dq' : 'tpl';
+        out.push(ch);
+        lastNonWsChar = ch;
+        lastIdent = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        const prev = i > 0 ? src[i - 1] : '';
+        if (prev !== '\\') {
+          state = 'block';
+          out.push(' ', ' ');
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '/' && next === '/') {
+        const prev = i > 0 ? src[i - 1] : '';
+        if (prev !== ':' && prev !== '\\') {
+          state = 'line';
+          out.push(' ', ' ');
+          i += 2;
+          continue;
+        }
+      }
+      if (
+        ch === '/' &&
+        next !== '/' &&
+        next !== '*' &&
+        next !== '\n' &&
+        (lastNonWsChar === '' || REGEX_PREV_CHAR_RE.test(lastNonWsChar) || REGEX_PREV_KW_RE.test(lastIdent))
+      ) {
+        state = 'regex';
+        inRegexClass = false;
+        out.push(ch);
+        lastNonWsChar = '/';
+        lastIdent = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '<' && src.startsWith('<!--', i)) {
+        state = 'html';
+        out.push(' ', ' ', ' ', ' ');
+        i += 4;
+        continue;
+      }
+      out.push(ch);
+      recordCodeChar(ch);
+      i += 1;
+    } else if (state === 'sq' || state === 'dq') {
+      const quote = state === 'sq' ? "'" : '"';
+      if (ch === '\\' && i + 1 < len) {
+        out.push(ch, next);
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ch === '\n') {
+        state = 'code';
+        lastNonWsChar = ch;
+        lastIdent = '';
+      }
+      out.push(ch);
+      i += 1;
+    } else if (state === 'tpl') {
+      if (ch === '\\' && i + 1 < len) {
+        out.push(ch, next);
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        tplBraceStack.push(0);
+        state = 'code';
+        out.push(ch, next);
+        lastNonWsChar = '{';
+        lastIdent = '';
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        state = 'code';
+        lastNonWsChar = '`';
+        lastIdent = '';
+      }
+      out.push(ch);
+      i += 1;
+    } else if (state === 'regex') {
+      if (ch === '\\' && i + 1 < len && next !== '\n') {
+        out.push(ch, next);
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        state = 'code';
+        inRegexClass = false;
+        lastNonWsChar = '\n';
+        lastIdent = '';
+      } else if (ch === '[') {
+        inRegexClass = true;
+      } else if (ch === ']') {
+        inRegexClass = false;
+      } else if (ch === '/' && !inRegexClass) {
+        state = 'code';
+        lastNonWsChar = '/';
+        lastIdent = '';
+      }
+      out.push(ch);
+      i += 1;
+    } else if (state === 'line') {
+      if (ch === '\n') {
+        state = 'code';
+        out.push('\n');
+        lastNonWsChar = '\n';
+        lastIdent = '';
+      } else {
+        out.push(' ');
+      }
+      i += 1;
+    } else if (state === 'block') {
+      if (ch === '*' && next === '/') {
+        state = 'code';
+        out.push(' ', ' ');
+        i += 2;
+      } else {
+        out.push(ch === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+    } else if (state === 'html') {
+      if (ch === '-' && src.startsWith('-->', i)) {
+        state = 'code';
+        out.push(' ', ' ', ' ');
+        i += 3;
+      } else {
+        out.push(ch === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+    }
+  }
+
+  return out.join('');
 }
 
 // Detects non-empty dynamic `.innerHTML =` / `.outerHTML =` assignments in JS/TS/HTML/Vue/Svelte files.
@@ -861,6 +1080,7 @@ module.exports = {
   check,
   findSecret,
   isLuhnValid,
+  hasPathDlpViolation,
   findSourceDlpViolation,
   findDynamicInnerHtml,
   findUnsafeCode,

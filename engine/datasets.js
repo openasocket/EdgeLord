@@ -12,12 +12,14 @@ const {
   resolveCrewConfigDir,
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  assertNotProtectedOutputPath,
   readRegularBufferBounded,
   writeAtomicNoFollow,
   parsePlainJsonObject,
 } = require('../lib/fs-safe');
 const { CATEGORIES } = require('../hooks/corpus');
-const { sanitizeText, findSensitiveViolation } = require('../hooks/campaign');
+const { stripInvisibleChars, sanitizeText, findSensitiveViolation } = require('../hooks/campaign');
+const { hasPathDlpViolation, findSecret, findSourceDlpViolation } = require('../hooks/guard');
 
 const MAX_DATASET_QUERY_BYTES = 8192;
 const MAX_POINTER_BYTES = 16 * 1024;
@@ -45,6 +47,49 @@ const CWE_ID_RE = /^CWE-\d{1,5}$/;
 // Strips Crew wire tags and untrusted prompt frames from untrusted offline bundle records.
 const WIRE_TAG_RE =
   /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
+
+function stripAllInvisible(str) {
+  return stripInvisibleChars(String(str || '')).replace(/[\u2028\u2029]/g, ' ');
+}
+
+function safePrimitiveString(val) {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return '';
+}
+
+function safeFiniteNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function hasAnySensitivePathLeak(p) {
+  const s = String(p || '');
+  return Boolean(findSensitiveViolation(s) || findSecret(s, 'full') || findSourceDlpViolation(s) || hasPathDlpViolation(s));
+}
+
+function hasSensitiveStringLeaf(val, depth = 0) {
+  if (depth > 8 || val === null || val === undefined) return false;
+  if (typeof val === 'string') {
+    return hasAnySensitivePathLeak(val);
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (hasSensitiveStringLeaf(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (typeof val === 'object') {
+    for (const k of Object.keys(val)) {
+      if (hasSensitiveStringLeaf(val[k], depth + 1)) return true;
+    }
+  }
+  return false;
+}
 
 const ADVERSARIAL_SLICES = Object.freeze([
   'seclists',
@@ -147,9 +192,20 @@ function truncateUtf8(str, maxBytes) {
 
 function sanitizeDatasetString(raw, maxBytes = MAX_RECORD_STRING_BYTES, options = {}) {
   const preserveUnicode = options.preserveUnicode === true;
-  let s = String(raw == null ? '' : raw);
+  let s = safePrimitiveString(raw);
   if (s.includes('\0')) {
     s = s.replace(/\0/g, '\\u0000');
+  }
+  if (!preserveUnicode) {
+    s = stripAllInvisible(s);
+  } else {
+    const deobfuscated = stripAllInvisible(s);
+    WIRE_TAG_RE.lastIndex = 0;
+    if (WIRE_TAG_RE.test(deobfuscated)) {
+      WIRE_TAG_RE.lastIndex = 0;
+      s = deobfuscated.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+    }
+    WIRE_TAG_RE.lastIndex = 0;
   }
   s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
 
@@ -169,8 +225,22 @@ function sanitizeDatasetString(raw, maxBytes = MAX_RECORD_STRING_BYTES, options 
     s = s.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
   }
 
+  // Re-strip wire tags after sanitizeText in case percent/unicode decoding reconstructed a wire tag.
+  if (!preserveUnicode) {
+    s = stripAllInvisible(s);
+  } else {
+    const deobfuscatedPost = stripAllInvisible(s);
+    WIRE_TAG_RE.lastIndex = 0;
+    if (WIRE_TAG_RE.test(deobfuscatedPost)) {
+      WIRE_TAG_RE.lastIndex = 0;
+      s = deobfuscatedPost.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+    }
+    WIRE_TAG_RE.lastIndex = 0;
+  }
+  s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+
   const trimmed = truncateUtf8(s, maxBytes);
-  if (findSensitiveViolation(trimmed.text)) {
+  if (hasAnySensitivePathLeak(trimmed.text)) {
     return '[redacted]';
   }
   return trimmed.text;
@@ -375,17 +445,26 @@ function resolveDatasetsRoot(env = process.env, opts = {}) {
     assertNoAncestorSymlinks(root, 'datasets root');
     st = assertNotSymlinkIfExists(root, 'datasets root');
   } catch (err) {
-    throw wrapFsSafetyError(err, 'SYMLINK_REJECTED');
+    throw wrapFsSafetyError(err, 'INVALID_PATH');
   }
 
   if (st && !st.isDirectory()) {
     throw new DatasetError('INVALID_PATH', 'Datasets root exists but is not a directory');
   }
 
+  let realRoot = null;
+  if (st) {
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch (err) {
+      throw wrapFsSafetyError(err, 'INVALID_PATH');
+    }
+  }
+
   return {
     root,
     exists: Boolean(st),
-    realRoot: st ? fs.realpathSync(root) : null,
+    realRoot,
   };
 }
 
@@ -622,7 +701,7 @@ function loadVerifiedDataset(datasetId, opts = {}) {
     assertNoAncestorSymlinks(datasetDir, 'dataset directory');
     dsStat = assertNotSymlinkIfExists(datasetDir, 'dataset directory');
   } catch (err) {
-    throw wrapFsSafetyError(err, 'SYMLINK_REJECTED');
+    throw wrapFsSafetyError(err, 'INVALID_PATH');
   }
 
   if (!dsStat) {
@@ -640,7 +719,11 @@ function loadVerifiedDataset(datasetId, opts = {}) {
   if (!dsStat.isDirectory()) {
     throw new DatasetError('INVALID_PATH', `Dataset entry '${id}' is not a directory`);
   }
-  assertContainedRealpath(rootInfo.root, datasetDir, 'dataset directory');
+  try {
+    assertContainedRealpath(rootInfo.root, datasetDir, 'dataset directory');
+  } catch (err) {
+    throw wrapFsSafetyError(err, 'PATH_TRAVERSAL');
+  }
 
   const pointerPath = path.join(datasetDir, DATASET_CURRENT_POINTER_FILENAME);
   let pointerStat = null;
@@ -648,7 +731,7 @@ function loadVerifiedDataset(datasetId, opts = {}) {
     assertNoAncestorSymlinks(pointerPath, 'dataset current.json');
     pointerStat = assertNotSymlinkIfExists(pointerPath, 'dataset current.json');
   } catch (err) {
-    throw wrapFsSafetyError(err, 'SYMLINK_REJECTED');
+    throw wrapFsSafetyError(err, 'INVALID_PATH');
   }
 
   if (!pointerStat) {
@@ -663,7 +746,11 @@ function loadVerifiedDataset(datasetId, opts = {}) {
       bundles: [],
     };
   }
-  assertContainedRealpath(datasetDir, pointerPath, 'dataset current.json');
+  try {
+    assertContainedRealpath(datasetDir, pointerPath, 'dataset current.json');
+  } catch (err) {
+    throw wrapFsSafetyError(err, 'PATH_TRAVERSAL');
+  }
 
   let pointerRaw;
   try {
@@ -750,9 +837,9 @@ function inferAdversarialSlices(record, sliceHint = null) {
     }
   }
 
-  const id = String(record.vectorId || record.id || '').trim().toLowerCase();
-  const cat = String(record.category || '').trim().toLowerCase();
-  const cls = String(record.class || '').trim().toLowerCase();
+  const id = safePrimitiveString(record.vectorId || record.id).trim().toLowerCase();
+  const cat = safePrimitiveString(record.category).trim().toLowerCase();
+  const cls = safePrimitiveString(record.class).trim().toLowerCase();
 
   if (id.startsWith('blns-') || cat === 'blns' || cls === 'naughty-string') {
     matched.add('blns');
@@ -789,7 +876,7 @@ function inferAdversarialSlices(record, sliceHint = null) {
   if (
     record.asvsId ||
     id.startsWith('asvs-') ||
-    String(record.framework || '').toLowerCase().includes('asvs')
+    safePrimitiveString(record.framework).toLowerCase().includes('asvs')
   ) {
     matched.add('owasp-asvs-v5');
   }
@@ -938,16 +1025,15 @@ function extractCwesFromRecord(raw) {
 }
 
 function normalizeProbability(val) {
-  if (val === undefined || val === null || val === '') return null;
-  const n = Number(val);
-  if (!Number.isFinite(n)) return null;
+  const n = safeFiniteNumber(val);
+  if (n === null) return null;
   const clamped = Math.max(0, Math.min(1, n));
   return Math.round(clamped * 100000) / 100000;
 }
 
 function normalizeKevEpssRecord(raw, epssLookup = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const rawCve = String(raw.cve || raw.cveID || raw.cveId || raw.id || '').trim().toUpperCase();
+  const rawCve = safePrimitiveString(raw.cve || raw.cveID || raw.cveId || raw.id).trim().toUpperCase();
   if (!CVE_ID_RE.test(rawCve)) return null;
 
   const epssExtra = epssLookup && epssLookup.has(rawCve) ? epssLookup.get(rawCve) : null;
@@ -1092,26 +1178,40 @@ function recordMatchesSearchTokens(record, tokens) {
 
 function formatSafeExportPath(absPath, cwd) {
   const rel = path.relative(cwd, absPath).split(path.sep).join('/');
-  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !findSensitiveViolation(rel)) {
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !hasAnySensitivePathLeak(rel)) {
     return rel;
   }
   const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'dataset-query.json';
-  return findSensitiveViolation(base) ? 'redacted.json' : base;
+  return hasAnySensitivePathLeak(base) ? 'redacted.json' : base;
 }
 
 function writeOptionalQueryOut(outPathRaw, cwd, payload) {
   if (typeof outPathRaw !== 'string' || !outPathRaw.trim()) {
     throw new DatasetError('INVALID_PATH', '--out path must be a non-empty string');
   }
-  if (outPathRaw.includes('\0')) {
-    throw new DatasetError('INVALID_PATH', '--out path must not contain NUL bytes');
+  if (outPathRaw.includes('\0') || isUncPath(outPathRaw)) {
+    throw new DatasetError('INVALID_PATH', '--out path must not contain NUL bytes or UNC prefix');
   }
   const baseCwd = path.resolve(cwd || process.cwd());
   const absOut = path.isAbsolute(outPathRaw)
     ? path.resolve(outPathRaw)
     : path.resolve(baseCwd, outPathRaw);
   try {
-    writeAtomicNoFollow(absOut, JSON.stringify(payload, null, 2) + '\n', 'dataset query export', 0o600);
+    assertNotProtectedOutputPath(absOut, 'dataset query export');
+  } catch (err) {
+    throw new DatasetError('PATH_TRAVERSAL', sanitizeDatasetString(err && err.message ? err.message : String(err), 180));
+  }
+  const serialized = JSON.stringify(payload, null, 2) + '\n';
+  if (
+    findSensitiveViolation(serialized, payload) ||
+    findSecret(serialized, 'full') ||
+    findSourceDlpViolation(serialized) ||
+    hasSensitiveStringLeaf(payload)
+  ) {
+    throw new DatasetError('OUTPUT_OPSEC_VIOLATION', 'Refusing to write dataset export containing sensitive material');
+  }
+  try {
+    writeAtomicNoFollow(absOut, serialized, 'dataset query export', 0o600);
   } catch (err) {
     throw wrapFsSafetyError(err, 'INVALID_PATH');
   }
@@ -1159,16 +1259,28 @@ function enforceQueryByteBudget(result, maxBytes) {
     ({ json, bytes } = finalizeOutputBytes(result));
   }
 
-  // Final defense-in-depth OPSEC sweep across the exact serialized JSON payload.
-  if (findSensitiveViolation(json, result)) {
+  // Final defense-in-depth OPSEC sweep across the exact serialized JSON payload and raw string leaves.
+  if (
+    findSensitiveViolation(json, result) ||
+    findSecret(json, 'full') ||
+    findSourceDlpViolation(json) ||
+    hasSensitiveStringLeaf(result.records) ||
+    (result.query && hasAnySensitivePathLeak(result.query)) ||
+    (result.outPath && hasAnySensitivePathLeak(result.outPath))
+  ) {
     result.records = result.records.map((rec) => {
       const recStr = JSON.stringify(rec);
-      return findSensitiveViolation(recStr, rec) ? { redacted: true } : rec;
+      return findSensitiveViolation(recStr, rec) ||
+        findSecret(recStr, 'full') ||
+        findSourceDlpViolation(recStr) ||
+        hasSensitiveStringLeaf(rec)
+        ? { redacted: true }
+        : rec;
     });
-    if (result.query && findSensitiveViolation(result.query)) {
+    if (result.query && hasAnySensitivePathLeak(result.query)) {
       result.query = '[redacted]';
     }
-    if (result.outPath && findSensitiveViolation(result.outPath)) {
+    if (result.outPath && hasAnySensitivePathLeak(result.outPath)) {
       result.outPath = 'redacted.json';
     }
     ({ json, bytes } = finalizeOutputBytes(result));
@@ -1176,6 +1288,8 @@ function enforceQueryByteBudget(result, maxBytes) {
       result.records.pop();
       result.returned = result.records.length;
       result.truncated = true;
+      result.hasMore = result.offset + result.returned < result.totalMatches;
+      result.nextOffset = result.hasMore ? result.offset + result.returned : null;
       ({ json, bytes } = finalizeOutputBytes(result));
     }
   }
@@ -1279,7 +1393,7 @@ function queryDataset(datasetId, opts = {}) {
         if (!itemCwes.includes(cweFilter)) continue;
       }
       if (cveFilter) {
-        const recCve = String(item.record.cve || '').trim().toUpperCase();
+        const recCve = safePrimitiveString(item.record.cve).trim().toUpperCase();
         if (recCve !== cveFilter) continue;
       }
       if (!recordMatchesSearchTokens(item.record, searchTokens)) continue;
@@ -1502,22 +1616,33 @@ function loadAdversarialReferenceIndex(opts = {}) {
       const cwes = extractCwesFromRecord(item.record);
       for (const cwe of cwes) {
         if (!cweTop25.has(cwe)) {
-          const rank = Number.isFinite(Number(item.record.rank)) ? Number(item.record.rank) : 25;
+          const parsedRank = safeFiniteNumber(item.record.rank);
+          const rank = parsedRank !== null ? parsedRank : 25;
           cweTop25.set(cwe, {
             cwe,
             rank,
-            title: sanitizeDatasetString(item.record.title || item.record.description || cwe, 120),
+            title: sanitizeDatasetString(
+              safePrimitiveString(item.record.title) || safePrimitiveString(item.record.description) || cwe,
+              120
+            ),
           });
         }
       }
     }
     if (item.slices.has('owasp-asvs-v5')) {
-      const asvsId = String(item.record.asvsId || item.record.id || '').trim().toUpperCase();
+      const asvsId = safePrimitiveString(item.record.asvsId || item.record.id)
+        .trim()
+        .toUpperCase()
+        .replace(/^ASVS[-_\s:]*/i, '');
       if (asvsId && !asvsById.has(asvsId)) {
+        const parsedLevel = safeFiniteNumber(item.record.level);
         asvsById.set(asvsId, {
           asvsId,
-          level: Number.isFinite(Number(item.record.level)) ? Number(item.record.level) : 1,
-          title: sanitizeDatasetString(item.record.title || item.record.description || asvsId, 120),
+          level: parsedLevel !== null ? parsedLevel : 1,
+          title: sanitizeDatasetString(
+            safePrimitiveString(item.record.title) || safePrimitiveString(item.record.description) || asvsId,
+            120
+          ),
         });
       }
     }

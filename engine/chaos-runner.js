@@ -14,6 +14,7 @@ const { spawnSync } = require('child_process');
 const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  assertNotProtectedOutputPath,
   readRegularBufferBounded,
   readRegularFileBounded,
   writeAtomicNoFollow,
@@ -28,6 +29,11 @@ const {
   findSensitiveViolation,
   recordCampaign,
 } = require('../hooks/campaign');
+const {
+  hasPathDlpViolation,
+  findSecret,
+  findSourceDlpViolation,
+} = require('../hooks/guard');
 const {
   DatasetError,
   getFuzzVectorsForSlice,
@@ -2111,12 +2117,13 @@ function resolveRawLogTarget(id, options = {}) {
   const explicitOut = options.outPath || options.out;
 
   if (typeof explicitOut === 'string' && explicitOut.trim()) {
-    if (explicitOut.includes('\0')) {
-      throw new Error('Refusing NUL byte in --out path');
+    if (explicitOut.includes('\0') || /^\\\\[^\\]/.test(explicitOut) || /^\/\/[^/]/.test(explicitOut)) {
+      throw new Error('Refusing NUL byte or UNC prefix in --out path');
     }
     const resolvedOut = path.isAbsolute(explicitOut)
       ? path.resolve(explicitOut)
       : path.resolve(cwd, explicitOut);
+    assertNotProtectedOutputPath(resolvedOut, 'raw log outPath');
     assertNoAncestorSymlinks(resolvedOut, 'raw log outPath');
     assertNotSymlinkIfExists(resolvedOut, 'raw log outPath');
     return { absPath: resolvedOut, cwd, safeId };
@@ -2129,13 +2136,23 @@ function resolveRawLogTarget(id, options = {}) {
   return { absPath, cwd, safeId };
 }
 
+function hasRawPathSensitiveLeak(str) {
+  const s = String(str || '');
+  return Boolean(
+    findSensitiveViolation(s) ||
+      findSecret(s, 'full') ||
+      findSourceDlpViolation(s) ||
+      hasPathDlpViolation(s)
+  );
+}
+
 function formatSafeRawLogPath(absPath, cwd) {
   const rel = path.relative(cwd, absPath).split(path.sep).join('/');
-  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !findSensitiveViolation(rel)) {
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !hasRawPathSensitiveLeak(rel)) {
     return rel;
   }
   const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'artifact.json';
-  return findSensitiveViolation(base) ? 'redacted.json' : base;
+  return hasRawPathSensitiveLeak(base) ? 'redacted.json' : base;
 }
 
 function sanitizeRunId(rawId, fallbackPrefix = 'el') {
@@ -2143,7 +2160,7 @@ function sanitizeRunId(rawId, fallbackPrefix = 'el') {
   if (!raw) return generateRunId(fallbackPrefix);
   const preCleaned = deepSanitizeString(raw, 64);
   const charsetCleaned = preCleaned.replace(/[^A-Za-z0-9._-]/g, '_').replace(/\.{2,}/g, '_').slice(0, 64);
-  if (!charsetCleaned || !/^[A-Za-z0-9]/.test(charsetCleaned) || findSensitiveViolation(charsetCleaned)) {
+  if (!charsetCleaned || !/^[A-Za-z0-9]/.test(charsetCleaned) || hasRawPathSensitiveLeak(charsetCleaned)) {
     return generateRunId(fallbackPrefix);
   }
   return charsetCleaned;

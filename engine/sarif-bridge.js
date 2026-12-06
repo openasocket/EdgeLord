@@ -12,6 +12,7 @@ const path = require('path');
 const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  assertNotProtectedOutputPath,
   readRegularFileBounded,
   readRegularFileBoundedIfExists,
   writeAtomicNoFollow,
@@ -28,6 +29,7 @@ const {
   appendRainmakerInboxFault,
 } = require('../hooks/campaign');
 const {
+  hasPathDlpViolation,
   findSecret,
   findSourceDlpViolation,
 } = require('../hooks/guard');
@@ -151,7 +153,7 @@ class SarifBridgeError extends Error {
 }
 
 function hasOwn(obj, key) {
-  return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+  return Boolean(obj) && typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function isUncPath(rawPath) {
@@ -190,13 +192,39 @@ function wrapFsError(err, fallbackCode = 'INVALID_PATH') {
   return new SarifBridgeError(fallbackCode, scrubSarifText(msg, 180));
 }
 
+function safePrimitiveString(val) {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return '';
+}
+
+function safeFiniteNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function hasAnySensitiveLeak(text, obj = null) {
+  const s = String(text || '');
+  return Boolean(
+    findSensitiveViolation(s, obj || undefined) ||
+      findSecret(s, 'full') ||
+      findSourceDlpViolation(s)
+  );
+}
+
 /**
  * Scrubs untrusted SARIF strings against wire-tag injection, prompt injection frames,
  * sensitive URLs/IPs/emails/paths/tokens (hooks/campaign.js), and secrets/DLP (hooks/guard.js).
  */
 function scrubSarifText(raw, maxLen = 200) {
   if (raw === null || raw === undefined) return '';
-  let s = stripInvisibleChars(String(raw));
+  const rawStr = safePrimitiveString(raw);
+  if (!rawStr) return '';
+  let s = stripInvisibleChars(rawStr).replace(/[\u2028\u2029]/g, ' ');
   if (s.includes('\0')) s = s.replace(/\0/g, ' ');
   s = s.replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
   s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
@@ -213,22 +241,22 @@ function scrubSarifText(raw, maxLen = 200) {
     }
   }
 
-  // Defense-in-depth against residual secrets or DLP (SSN/PAN) matches.
-  if (findSecret(s) || findSourceDlpViolation(s)) {
+  // Defense-in-depth against residual secrets or DLP (SSN/PAN) matches (including delimiter-adjacent paths).
+  if (findSecret(s, 'full') || findSourceDlpViolation(s) || hasPathDlpViolation(s)) {
     s = s
-      .replace(/(?<![0-9A-Za-z_.-])\d{3}-\d{2}-\d{4}(?![0-9A-Za-z_.-])/g, '[redacted-dlp]')
-      .replace(/(?<![0-9A-Za-z_])[2-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?(?![0-9A-Za-z_])/g, '[redacted-dlp]')
-      .replace(/(?<![0-9A-Za-z_])3\d{3}[ -]?\d{6}[ -]?\d{4,5}(?![0-9A-Za-z_])/g, '[redacted-dlp]');
-    if (findSecret(s) || findSourceDlpViolation(s)) {
+      .replace(/(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)/g, '[redacted-dlp]')
+      .replace(/(?<!\d)[2-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?(?!\d)/g, (m) => (hasPathDlpViolation(m) ? '[redacted-dlp]' : m))
+      .replace(/(?<!\d)3\d{3}[ -]?\d{6}[ -]?\d{4,5}(?!\d)/g, (m) => (hasPathDlpViolation(m) ? '[redacted-dlp]' : m));
+    if (findSecret(s, 'full') || findSourceDlpViolation(s) || hasPathDlpViolation(s)) {
       s = '[redacted]';
     }
   }
 
-  // Re-strip wire tags in case de-obfuscation or redaction coalesced one.
-  s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+  // Re-strip wire tags & invisible chars in case de-obfuscation or redaction coalesced one.
+  s = stripInvisibleChars(s).replace(/[\u2028\u2029]/g, ' ').replace(WIRE_TAG_RE, '[wire-tag-redacted]');
   s = s.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
   const capped = truncateUtf8(s, maxLen).text;
-  if (findSensitiveViolation(capped) || findSecret(capped) || findSourceDlpViolation(capped)) {
+  if (hasPathSensitiveLeak(capped)) {
     return '[redacted]';
   }
   return capped;
@@ -253,6 +281,11 @@ function sanitizeRunId(rawId) {
   return cleaned;
 }
 
+function hasPathSensitiveLeak(p) {
+  const s = String(p || '');
+  return Boolean(hasAnySensitiveLeak(s) || hasPathDlpViolation(s));
+}
+
 function formatSafeRelPath(absPath, cwd) {
   const baseCwd = path.resolve(cwd || process.cwd());
   const rel = path.relative(baseCwd, absPath).split(path.sep).join('/');
@@ -260,13 +293,13 @@ function formatSafeRelPath(absPath, cwd) {
     rel &&
     !rel.startsWith('..') &&
     !path.isAbsolute(rel) &&
-    !findSensitiveViolation(rel) &&
+    !hasPathSensitiveLeak(rel) &&
     !/^(?:Users|home|private|var|tmp|etc)\//.test(rel)
   ) {
     return rel;
   }
   const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'artifact.json';
-  return findSensitiveViolation(base) ? 'redacted.json' : base;
+  return hasPathSensitiveLeak(base) ? 'redacted.json' : base;
 }
 
 // ============================================================================
@@ -373,7 +406,8 @@ function normalizeSeverity(result, rule) {
         return 'info';
       }
     }
-    const lower = String(raw).trim().toLowerCase();
+    const lower = safePrimitiveString(raw).trim().toLowerCase();
+    if (!lower) continue;
     if (lower === 'critical' || lower === 'crit' || lower === 'p0') return 'critical';
     if (lower === 'high' || lower === 'error' || lower === 'severe' || lower === 'p1') return 'high';
     if (lower === 'medium' || lower === 'moderate' || lower === 'warning' || lower === 'warn' || lower === 'p2') {
@@ -383,10 +417,10 @@ function normalizeSeverity(result, rule) {
     if (lower === 'info' || lower === 'informational' || lower === 'none') return 'info';
   }
 
-  const level = String(
-    (result && result.level) ||
-      (rule && rule.defaultConfiguration && rule.defaultConfiguration.level) ||
-      'warning'
+  const level = (
+    safePrimitiveString(result && result.level) ||
+    safePrimitiveString(rule && rule.defaultConfiguration && rule.defaultConfiguration.level) ||
+    'warning'
   )
     .trim()
     .toLowerCase();
@@ -495,7 +529,11 @@ function sanitizeSarifFilePath(rawUri, cwd) {
   candidate = candidate.replace(/\\/g, '/').replace(/^\/+([A-Za-z]:\/)/, '$1');
 
   // If absolute and inside cwd, relativize cleanly; otherwise never leak local absolute paths.
-  if (path.isAbsolute(candidate) || /^[A-Za-z]:\//.test(candidate)) {
+  if (/^[A-Za-z]:\//.test(candidate) && process.platform !== 'win32') {
+    const base = path.posix.basename(candidate);
+    if (!base || base === '.' || base === '..') return null;
+    candidate = base;
+  } else if (path.isAbsolute(candidate) || /^[A-Za-z]:\//.test(candidate)) {
     const baseCwd = path.resolve(cwd || process.cwd());
     const rel = path.relative(baseCwd, path.resolve(candidate)).split(path.sep).join('/');
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
@@ -509,7 +547,10 @@ function sanitizeSarifFilePath(rawUri, cwd) {
 
   candidate = candidate.replace(/^\.\//, '');
   const clean = sanitizeBoundaryTarget(candidate);
-  if (clean) return clean;
+  if (clean) {
+    if (hasPathSensitiveLeak(clean)) return null;
+    return clean;
+  }
 
   // Fallback for safe relative file names with spaces/chars not matching SAFE_PATH
   const norm = path.posix.normalize(candidate);
@@ -521,11 +562,12 @@ function sanitizeSarifFilePath(rawUri, cwd) {
     norm.includes('..') ||
     /^(?:Users|home|private|var|tmp|etc)\//i.test(norm) ||
     /(?:^|\/)(?:\.env(?:\.|$)|\.ai-audit(?:\/|$))/i.test(norm) ||
-    findSensitiveViolation(norm)
+    hasPathSensitiveLeak(norm)
   ) {
     return null;
   }
-  return scrubSarifText(norm, 120) || null;
+  const scrubbedNorm = scrubSarifText(norm, 120);
+  return scrubbedNorm && !hasPathSensitiveLeak(scrubbedNorm) ? scrubbedNorm : null;
 }
 
 function sanitizeRouteAndMethod(result, rule) {
@@ -588,13 +630,14 @@ function sanitizeRouteAndMethod(result, rule) {
     }
 
     if (!s.startsWith('/')) continue;
+    s = '/' + s.replace(/^\/+/, '');
     if (s.includes('..') || /\0/.test(s)) continue;
     // Never accept absolute local filesystem paths masquerading as HTTP routes.
     if (/^\/(?:Users|home|private|var|tmp|etc|Volumes|root)(?:\/|$)/i.test(s)) continue;
     if (!SAFE_ROUTE_PATH_RE.test(s)) {
       s = '/' + s.replace(/^\/+/, '').replace(/[^A-Za-z0-9._~:/@-]/g, '_').slice(0, 120);
     }
-    if (findSensitiveViolation(s) || findSecret(s) || findSourceDlpViolation(s)) continue;
+    if (hasPathSensitiveLeak(s)) continue;
     route = s.slice(0, 120);
     break;
   }
@@ -607,8 +650,8 @@ function extractLineNumber(result) {
   for (const loc of result.locations.slice(0, 4)) {
     const region = loc && loc.physicalLocation && loc.physicalLocation.region;
     if (region && region.startLine !== undefined && region.startLine !== null) {
-      const n = Number(region.startLine);
-      if (Number.isSafeInteger(n) && n >= 1 && n <= 10000000) {
+      const n = safeFiniteNumber(region.startLine);
+      if (n !== null && Number.isSafeInteger(n) && n >= 1 && n <= 10000000) {
         return n;
       }
     }
@@ -676,7 +719,11 @@ function detectExplicitCrossBoundary(result, rule, route, sink) {
   if (rProps.crossBoundary === true || rProps.isCrossBoundary === true || rProps.extToInt === true) {
     return true;
   }
-  const boundaryStr = String(rProps.boundary || rProps.trustBoundary || ruleProps.boundary || '').toLowerCase();
+  const boundaryStr = (
+    safePrimitiveString(rProps.boundary) ||
+    safePrimitiveString(rProps.trustBoundary) ||
+    safePrimitiveString(ruleProps.boundary)
+  ).toLowerCase();
   if (boundaryStr.includes('ext') && boundaryStr.includes('int')) return true;
 
   const tags = []
@@ -816,7 +863,8 @@ function parseSarifFile(sarifPath, opts = {}) {
     assertNoAncestorSymlinks(resolved, 'SARIF file');
     const st = assertNotSymlinkIfExists(resolved, 'SARIF file');
     if (!st) {
-      throw new SarifBridgeError('INVALID_PATH', `SARIF file does not exist: ${path.basename(resolved)}`);
+      const safeBase = hasPathSensitiveLeak(path.basename(resolved)) ? 'redacted.sarif' : path.basename(resolved);
+      throw new SarifBridgeError('INVALID_PATH', `SARIF file does not exist: ${safeBase}`);
     }
     rawText = readRegularFileBounded(resolved, maxBytes, 'SARIF file');
   } catch (err) {
@@ -877,10 +925,15 @@ function parseSarifFile(sarifPath, opts = {}) {
         (res.rule && typeof res.rule.id === 'string' && res.rule.id.trim()) ||
         null;
       let rule = null;
+      const ruleIdx = Number.isInteger(res.ruleIndex)
+        ? res.ruleIndex
+        : res.rule && Number.isInteger(res.rule.index)
+          ? res.rule.index
+          : -1;
       if (rawRuleId && !FORBIDDEN_KEYS.has(rawRuleId) && ruleById.has(rawRuleId)) {
         rule = ruleById.get(rawRuleId);
-      } else if (Number.isInteger(res.ruleIndex) && res.ruleIndex >= 0 && res.ruleIndex < ruleByIndex.length) {
-        rule = ruleByIndex[res.ruleIndex];
+      } else if (ruleIdx >= 0 && ruleIdx < ruleByIndex.length) {
+        rule = ruleByIndex[ruleIdx];
       }
 
       const resolvedRuleId = rawRuleId || (rule && typeof rule.id === 'string' ? rule.id.trim() : '') || 'unknown-rule';
@@ -1140,7 +1193,8 @@ function prioritizeSarifFindingsWithMeta(inputFindings, envOrOpts = process.env)
       const asvsMatches = [];
       let bestAsvsLevel = null;
       for (const asvsId of asvsCandidates) {
-        const key = String(asvsId).toUpperCase();
+        const key = safePrimitiveString(asvsId).trim().toUpperCase().replace(/^ASVS[-_\s:]*/i, '');
+        if (!key) continue;
         const entry = refIndex.asvsById.get(key);
         if (entry) {
           asvsMatches.push(entry.asvsId);
@@ -1214,13 +1268,15 @@ function prioritizeSarifFindingsWithMeta(inputFindings, envOrOpts = process.env)
     if (rankA !== rankB) return rankA - rankB;
     const sevDiff = (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0);
     if (sevDiff !== 0) return sevDiff;
-    const ruleCmp = String(a.ruleId || '').localeCompare(String(b.ruleId || ''));
+    const ruleCmp = safePrimitiveString(a.ruleId).localeCompare(safePrimitiveString(b.ruleId));
     if (ruleCmp !== 0) return ruleCmp;
-    const fileCmp = String(a.file || '').localeCompare(String(b.file || ''));
+    const fileCmp = safePrimitiveString(a.file).localeCompare(safePrimitiveString(b.file));
     if (fileCmp !== 0) return fileCmp;
-    const lineDiff = (a.line ?? 0) - (b.line ?? 0);
+    const lineA = safeFiniteNumber(a.line) ?? 0;
+    const lineB = safeFiniteNumber(b.line) ?? 0;
+    const lineDiff = lineA - lineB;
     if (lineDiff !== 0) return lineDiff;
-    return String(a.fingerprint || '').localeCompare(String(b.fingerprint || ''));
+    return safePrimitiveString(a.fingerprint).localeCompare(safePrimitiveString(b.fingerprint));
   });
 
   const ranked = enriched.map((item, idx) => ({
@@ -1290,10 +1346,11 @@ function resolveReproducerOutDir(outDir, cwd) {
     targetDir = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(baseCwd, trimmed);
   }
 
-  // Block writes into protected directories (.ai-audit, .git).
-  const normPosix = targetDir.split(path.sep).join('/');
-  if (/(?:^|\/)(?:\.ai-audit|\.git)(?:\/|$)/i.test(normPosix)) {
-    throw new SarifBridgeError('PATH_TRAVERSAL', 'Refusing to write reproducers into protected directory');
+  // Block writes into protected directories (.ai-audit, .git) or Crew stores.
+  try {
+    assertNotProtectedOutputPath(targetDir, 'reproducer outDir');
+  } catch (err) {
+    throw new SarifBridgeError('PATH_TRAVERSAL', scrubSarifText(err && err.message ? err.message : String(err), 180));
   }
 
   try {
@@ -1309,7 +1366,7 @@ function resolveReproducerOutDir(outDir, cwd) {
   return targetDir;
 }
 
-function buildSanitizedReproducerMetadata(finding) {
+function buildSanitizedReproducerMetadata(finding, cwd = process.cwd()) {
   if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
     throw new SarifBridgeError('INVALID_FINDING', 'generateReproducerHarness requires a finding object');
   }
@@ -1318,7 +1375,7 @@ function buildSanitizedReproducerMetadata(finding) {
   const cwes = [];
   const rawCwes = Array.isArray(finding.cwes) ? finding.cwes : finding.cwe ? [finding.cwe] : [];
   for (const c of rawCwes) {
-    const s = String(c || '').trim().toUpperCase();
+    const s = safePrimitiveString(c).trim().toUpperCase();
     if (/^CWE-\d{1,5}$/.test(s) && !cwes.includes(s)) cwes.push(s);
   }
   const cwe = cwes[0] || null;
@@ -1326,7 +1383,7 @@ function buildSanitizedReproducerMetadata(finding) {
   const cves = [];
   const rawCves = Array.isArray(finding.cves) ? finding.cves : finding.cve ? [finding.cve] : [];
   for (const c of rawCves) {
-    const s = String(c || '').trim().toUpperCase();
+    const s = safePrimitiveString(c).trim().toUpperCase();
     if (/^CVE-\d{4}-\d{4,7}$/.test(s) && !cves.includes(s)) cves.push(s);
   }
   const cve = cves[0] || null;
@@ -1337,11 +1394,10 @@ function buildSanitizedReproducerMetadata(finding) {
     : finding.confirmed
       ? 'sast-confirmed'
       : 'static-only';
-  const file = finding.file ? sanitizeSarifFilePath(String(finding.file), process.cwd()) : null;
-  const line =
-    Number.isSafeInteger(Number(finding.line)) && Number(finding.line) >= 1
-      ? Number(finding.line)
-      : null;
+  const rawFile = safePrimitiveString(finding.file);
+  const file = rawFile ? sanitizeSarifFilePath(rawFile, cwd) : null;
+  const parsedLine = safeFiniteNumber(finding.line);
+  const line = parsedLine !== null && Number.isSafeInteger(parsedLine) && parsedLine >= 1 ? parsedLine : null;
 
   let route = null;
   if (typeof finding.route === 'string' && finding.route.trim()) {
@@ -1528,7 +1584,7 @@ const path = require('node:path');
 const FINDING = Object.freeze(${jsonBlob});
 
 function resolveLocalModuleSafe(rootDir, relFile) {
-  if (typeof relFile !== 'string' || !relFile || relFile.includes('..') || path.isAbsolute(relFile)) {
+  if (typeof relFile !== 'string' || !relFile || relFile.includes('\\0') || relFile.includes('..') || path.isAbsolute(relFile)) {
     return null;
   }
   const base = path.resolve(rootDir);
@@ -1537,17 +1593,32 @@ function resolveLocalModuleSafe(rootDir, relFile) {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
     return null;
   }
-  let st;
-  try {
-    st = fs.lstatSync(candidate);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
-    throw err;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = base;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    let segStat;
+    try {
+      segStat = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      throw err;
+    }
+    if (segStat.isSymbolicLink()) {
+      throw new Error('Refusing symlink in target path');
+    }
   }
+  const st = fs.lstatSync(candidate);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error('Refusing symlink or non-regular target file');
   }
-  return candidate;
+  const realBase = fs.realpathSync(base);
+  const realCand = fs.realpathSync(candidate);
+  const realRel = path.relative(realBase, realCand);
+  if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    throw new Error('Refusing target escaping workspace realpath');
+  }
+  return realCand;
 }
 
 test('SARIF finding metadata & local-boundary invariant', () => {
@@ -1591,7 +1662,7 @@ test('local module containment & reproducer probe', () => {
 function generateReproducerHarness(finding, outDir, opts = {}) {
   const options = opts && typeof opts === 'object' ? opts : {};
   const cwd = path.resolve(options.cwd || process.cwd());
-  const meta = buildSanitizedReproducerMetadata(finding);
+  const meta = buildSanitizedReproducerMetadata(finding, cwd);
   const targetDir = resolveReproducerOutDir(outDir, cwd);
 
   const ruleSlug = slugifyToken(meta.ruleId, 28, 'finding');
@@ -1756,25 +1827,32 @@ function enforceSummaryBudgetAndOpsec(summary, maxBytes) {
   trimToBudget();
 
   // Defense-in-depth OPSEC sweep across serialized JSON summary.
-  if (findSensitiveViolation(json, summary) || findSecret(json) || findSourceDlpViolation(json)) {
+  if (hasAnySensitiveLeak(json, summary)) {
     summary.findings = (summary.findings || []).map((f) => {
       const s = JSON.stringify(f);
-      return findSensitiveViolation(s, f) || findSecret(s) || findSourceDlpViolation(s)
+      return hasAnySensitiveLeak(s, f)
         ? { ruleId: scrubSarifText(f.ruleId || 'redacted', 48), fingerprint: f.fingerprint, redacted: true }
         : f;
     });
     summary.reproducers = (summary.reproducers || []).map((r) => {
       const s = JSON.stringify(r);
-      return findSensitiveViolation(s, r) ? { ruleId: scrubSarifText(r.ruleId || 'redacted', 48), redacted: true } : r;
+      return hasAnySensitiveLeak(s, r) ? { ruleId: scrubSarifText(r.ruleId || 'redacted', 48), redacted: true } : r;
     });
-    if (summary.sourceFile && findSensitiveViolation(summary.sourceFile)) {
+    if (summary.sourceFile && hasPathSensitiveLeak(summary.sourceFile)) {
       summary.sourceFile = 'redacted.sarif';
     }
-    if (summary.outPath && findSensitiveViolation(summary.outPath)) {
+    if (summary.outPath && hasPathSensitiveLeak(summary.outPath)) {
       summary.outPath = 'redacted.json';
     }
     ({ json, bytes } = finalizeSummaryBytes(summary));
     trimToBudget();
+
+    if (hasAnySensitiveLeak(json, summary)) {
+      throw new SarifBridgeError(
+        'INBOX_CENSOR_REJECTED',
+        'Refusing to emit SARIF summary containing residual sensitive material'
+      );
+    }
   }
 
   if (bytes > budget) {
@@ -1799,7 +1877,19 @@ function writeOptionalReportOut(outPathRaw, cwd, fullReport) {
     ? path.resolve(outPathRaw)
     : path.resolve(baseCwd, outPathRaw);
   try {
-    writeAtomicNoFollow(absOut, JSON.stringify(fullReport, null, 2) + '\n', 'SARIF intake report', 0o600);
+    assertNotProtectedOutputPath(absOut, 'SARIF intake report');
+  } catch (err) {
+    throw new SarifBridgeError('PATH_TRAVERSAL', scrubSarifText(err && err.message ? err.message : String(err), 180));
+  }
+  const serialized = JSON.stringify(fullReport, null, 2) + '\n';
+  if (hasAnySensitiveLeak(serialized, fullReport)) {
+    throw new SarifBridgeError(
+      'INBOX_CENSOR_REJECTED',
+      'Refusing to write SARIF report containing residual sensitive material'
+    );
+  }
+  try {
+    writeAtomicNoFollow(absOut, serialized, 'SARIF intake report', 0o600);
   } catch (err) {
     throw wrapFsError(err, 'INVALID_PATH');
   }

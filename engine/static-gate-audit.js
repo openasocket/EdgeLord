@@ -13,11 +13,13 @@ const { spawnSync } = require('child_process');
 
 const {
   assertNoAncestorSymlinks,
+  assertNotProtectedOutputPath,
   readRegularFileBounded,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
 const {
   isLuhnValid,
+  hasPathDlpViolation,
   findSourceDlpViolation,
   findSecret,
   findDynamicInnerHtml,
@@ -53,7 +55,19 @@ const REDACT_PAN_CANDIDATE_RE =
   /(?<![0-9A-Za-z_])([2-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?|3\d{3}[ -]?\d{6}[ -]?\d{4,5})(?![0-9A-Za-z_])/g;
 const REDACT_PRIVATE_KEY_RE =
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/g;
-const REDACT_NAMED_SECRET_RE = new RegExp(
+const REDACT_PRIVATE_KEY_SINGLE_RE =
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/;
+const NAMED_SECRET_SINGLE_BY_KIND = Object.freeze({
+  'AWS access key': /\b(?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{16}\b/,
+  'GitHub token': /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/,
+  'Slack token': /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+  'Stripe live key': /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/,
+  'Google API key': /\bAIza[0-9A-Za-z_-]{35}\b/,
+  'Anthropic API key': /\bsk-ant-[A-Za-z0-9_-]{20,}/,
+  'OpenAI API key': /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)/,
+  'npm token': /\bnpm_[A-Za-z0-9]{20,}\b/,
+});
+const REDACT_NAMED_SECRET_SRC =
   '(?:' +
     '\\b(?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{16}\\b' +
     '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b' +
@@ -63,11 +77,13 @@ const REDACT_NAMED_SECRET_RE = new RegExp(
     '|\\bsk-ant-[A-Za-z0-9_-]{20,}' +
     '|\\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)' +
     '|\\bnpm_[A-Za-z0-9]{20,}\\b' +
-  ')',
-  'g'
-);
+  ')';
+const REDACT_NAMED_SECRET_RE = new RegExp(REDACT_NAMED_SECRET_SRC, 'g');
+const REDACT_NAMED_SECRET_SINGLE_RE = new RegExp(REDACT_NAMED_SECRET_SRC);
 const REDACT_GENERIC_SECRET_RE =
-  /(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*)(["'`])([^"'`\s]{12,})(\2)/gi;
+  /(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*)(["'`])([^"'`\s]{12,})(["'`])/gi;
+const PLACEHOLDER_SECRET_RE =
+  /(example|changeme|change_me|dummy|placeholder|your[_-]|xxxx|\*\*\*\*|<[^>]+>|\$\{|process\.env|os\.environ|getenv|test|fake|redacted|hostile|payload)/i;
 const REDACT_AUTH_HEADER_RE =
   /(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
@@ -207,14 +223,33 @@ function normalizeUnsafeRule(kind) {
   return slugifyRule(kind, 'unsafe-code');
 }
 
+function hasAnySensitiveLeak(text, obj = null) {
+  const s = String(text || '');
+  return Boolean(
+    findSensitiveViolation(s, obj || undefined) ||
+      findSecret(s, 'full') ||
+      findSourceDlpViolation(s)
+  );
+}
+
+function hasPathSensitiveLeak(p) {
+  const s = String(p || '');
+  return Boolean(hasAnySensitiveLeak(s) || hasPathDlpViolation(s));
+}
+
 function sanitizeErrorMessage(raw, maxLen = 180) {
-  let s = stripInvisibleChars(String(raw == null ? '' : raw));
+  let s = stripInvisibleChars(String(raw == null ? '' : raw)).replace(/[\u2028\u2029]/g, ' ');
+  s = redactDlpAndSecrets(s);
   s = s.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(WIRE_TAG_RE, '[wire-tag-redacted]');
   s = redactDlpAndSecrets(s);
   s = sanitizeText(s, maxLen * 2);
-  if (findSensitiveViolation(s) || findSecret(s, 'full') || findSourceDlpViolation(s)) {
+  s = stripInvisibleChars(s).replace(/[\u2028\u2029]/g, ' ').replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+  WIRE_TAG_RE.lastIndex = 0;
+  if (hasPathSensitiveLeak(s) || WIRE_TAG_RE.test(s)) {
+    WIRE_TAG_RE.lastIndex = 0;
     return 'Static gate audit error (details redacted)';
   }
+  WIRE_TAG_RE.lastIndex = 0;
   return truncateUtf8(s.replace(/\s{2,}/g, ' ').trim(), maxLen).text;
 }
 
@@ -267,7 +302,9 @@ function redactSnippet(rawLine, category = 'static-gate', maxBytes = MAX_SNIPPET
   const fallback = `[redacted ${slugifyRule(category, 'finding')} line]`;
   if (rawLine === null || rawLine === undefined) return fallback;
 
-  let s = stripInvisibleChars(String(rawLine));
+  let s = stripInvisibleChars(String(rawLine)).replace(/[\u2028\u2029]/g, ' ');
+  // Redact secrets/DLP before stripping control characters so embedded control chars cannot split a secret token.
+  s = redactDlpAndSecrets(s);
   s = s.replace(/[\r\n\t\u0000-\u001F\u007F]+/g, ' ');
   s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
   s = redactDlpAndSecrets(s);
@@ -280,7 +317,7 @@ function redactSnippet(rawLine, category = 'static-gate', maxBytes = MAX_SNIPPET
     s = sanitizeText(s, Math.max(64, maxBytes * 2));
   }
 
-  s = s.replace(WIRE_TAG_RE, '[wire-tag-redacted]');
+  s = stripInvisibleChars(s).replace(/[\u2028\u2029]/g, ' ').replace(WIRE_TAG_RE, '[wire-tag-redacted]');
   s = s.replace(/\s{2,}/g, ' ').trim();
   const capped = truncateUtf8(s, maxBytes).text.trim();
 
@@ -302,7 +339,7 @@ function formatSafeDisplayPath(absPath, cwd) {
     rel &&
     !rel.startsWith('..') &&
     !path.isAbsolute(rel) &&
-    !findSensitiveViolation(rel) &&
+    !hasPathSensitiveLeak(rel) &&
     !/^(?:Users|home|private|var|tmp|etc)\//.test(rel)
   ) {
     return rel;
@@ -313,7 +350,7 @@ function formatSafeDisplayPath(absPath, cwd) {
   const candidate =
     /^tests?$/i.test(parentName) && baseName ? `${parentName}/${baseName}` : baseName;
   const cleaned = candidate.replace(/[^A-Za-z0-9._/@-]/g, '_') || 'redacted-file';
-  if (findSensitiveViolation(cleaned) || findSecret(cleaned, 'full') || findSourceDlpViolation(cleaned)) {
+  if (hasPathSensitiveLeak(cleaned)) {
     return 'redacted-file';
   }
   return cleaned;
@@ -439,7 +476,7 @@ function discoverGitDiffFiles(options = {}) {
       : null;
 
   const discovered = new Set();
-  const baseFlags = ['diff', '--name-only', '--diff-filter=ACMR', '-z', '--no-ext-diff', '--no-textconv'];
+  const baseFlags = ['diff', '--name-only', '--relative', '--diff-filter=ACMR', '-z', '--no-ext-diff', '--no-textconv'];
 
   if (base) {
     for (const p of runGitDiffNameOnly([...baseFlags, base, '--'], cwd, env)) {
@@ -564,14 +601,23 @@ function maskOneDlpTokenOnLine(line, isSsn) {
 
 function maskOneSecretOnLine(line, kind) {
   if (kind === 'private key') {
-    const next = line.replace(REDACT_PRIVATE_KEY_RE, '[REDACTED-PRIVATE-KEY]');
+    const next = line.replace(REDACT_PRIVATE_KEY_SINGLE_RE, '[REDACTED-PRIVATE-KEY]');
     return next !== line ? next : '';
   }
   if (kind === 'credential assigned a literal value') {
-    const next = line.replace(REDACT_GENERIC_SECRET_RE, '$1$2[REDACTED-SECRET]$4');
-    return next !== line ? next : '';
+    let replaced = false;
+    const next = line.replace(REDACT_GENERIC_SECRET_RE, (m, p1, p2, val, p4) => {
+      if (replaced || PLACEHOLDER_SECRET_RE.test(val)) return m;
+      replaced = true;
+      return `${p1}${p2}[REDACTED-SECRET]${p4}`;
+    });
+    return replaced ? next : '';
   }
-  const next = line.replace(REDACT_NAMED_SECRET_RE, '[REDACTED-SECRET]');
+  const singleRe =
+    typeof kind === 'string' && Object.prototype.hasOwnProperty.call(NAMED_SECRET_SINGLE_BY_KIND, kind)
+      ? NAMED_SECRET_SINGLE_BY_KIND[kind]
+      : REDACT_NAMED_SECRET_SINGLE_RE;
+  const next = line.replace(singleRe, '[REDACTED-SECRET]');
   return next !== line ? next : '';
 }
 
@@ -836,6 +882,24 @@ function auditFile(rawFilePath, options = {}) {
 // Bounded <= 8 KiB Summary Serialization & Optional Atomic --out Export
 // ============================================================================
 
+function scrubFindingsForOpsec(findings) {
+  return (findings || []).map((f) => {
+    const serialized = JSON.stringify(f);
+    if (hasAnySensitiveLeak(serialized, f) || hasPathSensitiveLeak(f.file)) {
+      return {
+        file: hasPathSensitiveLeak(f.file) ? 'redacted-file' : f.file,
+        line: f.line,
+        category: f.category,
+        rule: f.rule,
+        redactedSnippet: hasAnySensitiveLeak(f.redactedSnippet)
+          ? `[redacted ${slugifyRule(f.category, 'finding')} line]`
+          : f.redactedSnippet,
+      };
+    }
+    return f;
+  });
+}
+
 function finalizeSummaryBytes(summary) {
   let json = JSON.stringify(summary);
   let bytes = Buffer.byteLength(json, 'utf8');
@@ -879,41 +943,21 @@ function enforceSummaryBudgetAndOpsec(summary, maxBytes = MAX_AUDIT_SUMMARY_BYTE
 
   // Fail-closed JSON-wide OPSEC/secret/DLP sweep so zero raw sensitive values can ever escape.
   if (
-    findSensitiveViolation(json, summary) ||
-    findSecret(json, 'full') ||
-    findSourceDlpViolation(json)
+    hasAnySensitiveLeak(json, summary) ||
+    (summary.outPath && hasPathSensitiveLeak(summary.outPath)) ||
+    (summary.base && hasPathSensitiveLeak(summary.base))
   ) {
-    summary.findings = (summary.findings || []).map((f) => {
-      const serialized = JSON.stringify(f);
-      if (
-        findSensitiveViolation(serialized, f) ||
-        findSecret(serialized, 'full') ||
-        findSourceDlpViolation(serialized)
-      ) {
-        return {
-          file: findSensitiveViolation(f.file) ? 'redacted-file' : f.file,
-          line: f.line,
-          category: f.category,
-          rule: f.rule,
-          redactedSnippet: `[redacted ${slugifyRule(f.category, 'finding')} line]`,
-        };
-      }
-      return f;
-    });
-    if (summary.outPath && findSensitiveViolation(summary.outPath)) {
+    summary.findings = scrubFindingsForOpsec(summary.findings);
+    if (summary.outPath && hasPathSensitiveLeak(summary.outPath)) {
       summary.outPath = 'redacted.json';
     }
-    if (summary.base && findSensitiveViolation(summary.base)) {
+    if (summary.base && hasPathSensitiveLeak(summary.base)) {
       summary.base = '[redacted-ref]';
     }
     ({ json, bytes } = finalizeSummaryBytes(summary));
     trimToBudget();
 
-    if (
-      findSensitiveViolation(json, summary) ||
-      findSecret(json, 'full') ||
-      findSourceDlpViolation(json)
-    ) {
+    if (hasAnySensitiveLeak(json, summary)) {
       throw new StaticGateAuditError(
         'OUTPUT_OPSEC_VIOLATION',
         'Refusing to emit audit output containing residual sensitive material',
@@ -947,7 +991,21 @@ function writeOptionalReportOut(outPathRaw, cwd, fullReport) {
     ? path.resolve(outPathRaw)
     : path.resolve(baseCwd, outPathRaw);
   try {
-    writeAtomicNoFollow(absOut, JSON.stringify(fullReport, null, 2) + '\n', 'static gate audit report', 0o600);
+    assertNotProtectedOutputPath(absOut, 'static gate audit report');
+  } catch (err) {
+    throw new StaticGateAuditError('PATH_TRAVERSAL', sanitizeErrorMessage(err && err.message ? err.message : String(err)), null, 2);
+  }
+  const serialized = JSON.stringify(fullReport, null, 2) + '\n';
+  if (hasAnySensitiveLeak(serialized, fullReport)) {
+    throw new StaticGateAuditError(
+      'OUTPUT_OPSEC_VIOLATION',
+      'Refusing to write audit report containing residual sensitive material',
+      null,
+      1
+    );
+  }
+  try {
+    writeAtomicNoFollow(absOut, serialized, 'static gate audit report', 0o600);
   } catch (err) {
     throw wrapFsError(err, 'INVALID_PATH');
   }
@@ -1032,8 +1090,10 @@ function auditDiff(options = {}) {
   }
 
   allFindings.sort(compareFindings);
+  const sanitizedFindings = scrubFindingsForOpsec(allFindings);
+  const safeBase = validatedBase && hasPathSensitiveLeak(validatedBase) ? '[redacted-ref]' : validatedBase;
 
-  const faultCount = allFindings.length;
+  const faultCount = sanitizedFindings.length;
   const status = faultCount > 0 ? 'FAULT' : 'BULLETPROOF';
 
   const requestedOut = options.outPath !== undefined ? options.outPath : options.out;
@@ -1043,12 +1103,12 @@ function auditDiff(options = {}) {
       kind: 'static-gate-audit',
       status,
       mode,
-      ...(validatedBase ? { base: validatedBase } : {}),
+      ...(safeBase ? { base: safeBase } : {}),
       filesScanned,
       filesSkipped,
       faultCount,
       countsByCategory,
-      findings: allFindings,
+      findings: sanitizedFindings,
     });
   }
 
@@ -1056,7 +1116,7 @@ function auditDiff(options = {}) {
     kind: 'static-gate-audit',
     status,
     mode,
-    ...(validatedBase ? { base: validatedBase } : {}),
+    ...(safeBase ? { base: safeBase } : {}),
     filesScanned,
     filesSkipped,
     faultCount,
@@ -1068,7 +1128,7 @@ function auditDiff(options = {}) {
   };
 
   const budget = maxBytes - 1;
-  for (const item of allFindings) {
+  for (const item of sanitizedFindings) {
     summary.findings.push(item);
     const { bytes } = finalizeSummaryBytes(summary);
     if (bytes > budget) {
@@ -1077,7 +1137,7 @@ function auditDiff(options = {}) {
       break;
     }
   }
-  if (summary.findings.length < allFindings.length) {
+  if (summary.findings.length < sanitizedFindings.length) {
     summary.truncated = true;
   }
 
@@ -1139,6 +1199,9 @@ function parseCliArgs(argv) {
         `Unknown argument: ${sanitizeErrorMessage(tok, 48)}`
       );
     }
+  }
+  if (opts.files && opts.base) {
+    throw new StaticGateAuditError('USAGE_ERROR', '--files and --base cannot be combined');
   }
   return opts;
 }

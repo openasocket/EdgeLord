@@ -17,14 +17,21 @@ const path = require('path');
 const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  assertNotProtectedOutputPath,
   readRegularFileBounded,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
 const { CATEGORIES } = require('../hooks/corpus');
 const {
+  stripInvisibleChars,
   sanitizeText,
   findSensitiveViolation,
 } = require('../hooks/campaign');
+const {
+  hasPathDlpViolation,
+  findSecret,
+  findSourceDlpViolation,
+} = require('../hooks/guard');
 const {
   MAX_SUMMARY_BYTES,
   DEFAULT_SEED,
@@ -71,7 +78,11 @@ const CISA_KEV_EPSS_SLICES = new Set(['kev', 'epss', 'cve', 'cwe']);
 const DATASET_VALIDATION_CODES = new Set([
   'INVALID_DATASET_ID',
   'UNKNOWN_DATASET',
+  'INVALID_VERSION',
   'INVALID_DATASET_VERSION',
+  'INVALID_MANIFEST',
+  'INVALID_SHA256',
+  'BUNDLE_TOO_LARGE',
   'INVALID_SLICE',
   'INVALID_CVE',
   'INVALID_CWE',
@@ -88,6 +99,7 @@ const SARIF_VALIDATION_CODES = new Set([
   'PATH_TRAVERSAL',
   'NOT_REGULAR_FILE',
   'FILE_NOT_FOUND',
+  'SARIF_TOO_LARGE',
   'SIZE_EXCEEDED',
   'INVALID_JSON',
   'INVALID_SARIF',
@@ -95,6 +107,8 @@ const SARIF_VALIDATION_CODES = new Set([
   'INVALID_FINDING',
   'INVALID_OUT_DIR',
 ]);
+const CLI_WIRE_TAG_RE =
+  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
 const ALLOWED_STREAMS = new Set(['downstream', 'upstream']);
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const SAFE_CHECKS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:,[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
@@ -139,13 +153,18 @@ function rethrowDomainError(err) {
   throw err;
 }
 
+function hasAnySensitiveStringLeak(str) {
+  const s = String(str || '');
+  return Boolean(findSensitiveViolation(s) || findSecret(s, 'full') || findSourceDlpViolation(s) || hasPathDlpViolation(s));
+}
+
 function formatSafeCliOutPath(absPath, cwd) {
   const rel = path.relative(cwd, absPath).split(path.sep).join('/');
-  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !findSensitiveViolation(rel)) {
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !hasAnySensitiveStringLeak(rel)) {
     return rel;
   }
   const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'output.json';
-  return findSensitiveViolation(base) ? 'redacted.json' : base;
+  return hasAnySensitiveStringLeak(base) ? 'redacted.json' : base;
 }
 
 function readPackageVersion() {
@@ -163,13 +182,19 @@ function readPackageVersion() {
 }
 
 function sanitizeBrief(raw, maxLen = 200) {
-  let cleaned = sanitizeText(String(raw == null ? '' : raw), maxLen);
-  if (findSensitiveViolation(cleaned)) {
+  let cleaned = stripInvisibleChars(String(raw == null ? '' : raw))
+    .replace(/[\u2028\u2029]/g, ' ')
+    .replace(CLI_WIRE_TAG_RE, '[wire-tag-redacted]');
+  cleaned = sanitizeText(cleaned, maxLen);
+  cleaned = stripInvisibleChars(cleaned)
+    .replace(/[\u2028\u2029]/g, ' ')
+    .replace(CLI_WIRE_TAG_RE, '[wire-tag-redacted]');
+  if (hasAnySensitiveStringLeak(cleaned)) {
     cleaned = cleaned.replace(/[A-Za-z0-9+/_-]{12,}={0,2}/g, (tok) =>
-      findSensitiveViolation(tok) ? '[redacted]' : tok
+      hasAnySensitiveStringLeak(tok) ? '[redacted]' : tok
     );
-    cleaned = sanitizeText(cleaned, maxLen);
-    if (findSensitiveViolation(cleaned)) {
+    cleaned = sanitizeText(cleaned, maxLen).replace(CLI_WIRE_TAG_RE, '[wire-tag-redacted]');
+    if (hasAnySensitiveStringLeak(cleaned)) {
       return '[redacted]';
     }
   }
@@ -245,11 +270,44 @@ function maskSafeLoopbackInPlan(value, depth = 0) {
   return value;
 }
 
+function hasSensitiveLeafInObject(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    return Boolean(findSecret(value, 'full') || findSourceDlpViolation(value));
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasSensitiveLeafInObject(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (typeof value === 'object') {
+    for (const k of Object.keys(value)) {
+      if (hasSensitiveLeafInObject(value[k], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
 function hasUnexpectedSensitiveLeak(obj) {
   const inspectObj = Object.prototype.hasOwnProperty.call(obj, 'plan')
     ? { ...obj, plan: maskSafeLoopbackInPlan(obj.plan) }
     : obj;
-  return Boolean(findSensitiveViolation(JSON.stringify(inspectObj), inspectObj));
+  const serialized = JSON.stringify(inspectObj);
+  if (
+    findSensitiveViolation(serialized, inspectObj) ||
+    findSecret(serialized, 'full') ||
+    findSourceDlpViolation(serialized) ||
+    hasSensitiveLeafInObject(inspectObj)
+  ) {
+    return true;
+  }
+  for (const pathKey of ['rawLogPath', 'outPath', 'sourceFile', 'base', 'query', 'id', 'error']) {
+    if (typeof inspectObj[pathKey] === 'string' && hasPathDlpViolation(inspectObj[pathKey])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -404,11 +462,12 @@ function parseOutFlagValue(raw, cwd) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new CliUsageError('Invalid --out: expected non-empty file path');
   }
-  if (raw.includes('\0')) {
-    throw new CliValidationError('Refusing NUL byte in --out path');
+  if (raw.includes('\0') || /^\\\\[^\\]/.test(raw) || /^\/\/[^/]/.test(raw)) {
+    throw new CliValidationError('Refusing NUL byte or UNC prefix in --out path');
   }
   const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
   try {
+    assertNotProtectedOutputPath(resolved, '--out path');
     assertNoAncestorSymlinks(resolved, '--out path');
     const st = assertNotSymlinkIfExists(resolved, '--out path');
     if (st && st.isDirectory()) {
@@ -416,7 +475,9 @@ function parseOutFlagValue(raw, cwd) {
     }
   } catch (err) {
     if (err instanceof CliValidationError || err instanceof CliUsageError) throw err;
-    throw new CliValidationError(err && err.message ? err.message : String(err));
+    const msg = err && err.message ? err.message : String(err);
+    const code = /protected destination/i.test(msg) ? 'PATH_TRAVERSAL' : 'VALIDATION_ERROR';
+    throw new CliValidationError(msg, null, code, 2);
   }
   return resolved;
 }
