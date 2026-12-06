@@ -2,13 +2,14 @@
 'use strict';
 // Bounded on-demand CLI entry point for EdgeLord's local Chaos & Hostile Reproducer Engine.
 // Pure Node >= 18 stdlib; zero external npm dependencies.
-// Dispatches: fuzz, race, crash-sim, openapi, toxiproxy, load.
+// Dispatches: fuzz, race, crash-sim, openapi, toxiproxy, load, datasets, sarif-intake, audit-diff.
 // Invariants:
 //   - Strict flag & subcommand validation (unknown flags/subcommands exit 2 with concise JSON error)
 //   - Default stdout JSON capped at <= 8192 UTF-8 bytes (including trailing LF)
 //   - All output sanitized through hooks/campaign.js sanitizeText / findSensitiveViolation
 //   - Raw verbose logs written atomically under .local/edgelord/ (or validated --out) ONLY when invoked
 //   - Loopback-only enforcement for openapi, toxiproxy, and load via engine/loopback-faults.js
+//   - Zero outbound network I/O for datasets, sarif-intake, and audit-diff (--enclave safe)
 
 const fs = require('fs');
 const path = require('path');
@@ -17,6 +18,7 @@ const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
   readRegularFileBounded,
+  writeAtomicNoFollow,
 } = require('../lib/fs-safe');
 const { CATEGORIES } = require('../hooks/corpus');
 const {
@@ -26,6 +28,7 @@ const {
 const {
   MAX_SUMMARY_BYTES,
   DEFAULT_SEED,
+  MAX_DATASET_SAMPLE_LIMIT,
   runRaceStorm,
   runCrashRecoveryChaos,
   runPayloadFuzz,
@@ -38,6 +41,22 @@ const {
   runToxiproxyFault,
   runLocalLoadSpike,
 } = require('./loopback-faults');
+const {
+  MAX_QUERY_LIMIT,
+  ADVERSARIAL_SLICES,
+  DatasetError,
+  validateDatasetId,
+  getDatasetStatus,
+  queryDataset,
+} = require('./datasets');
+const {
+  SarifBridgeError,
+  ingestSarifToInbox,
+} = require('./sarif-bridge');
+const {
+  StaticGateAuditError,
+  auditDiff,
+} = require('./static-gate-audit');
 
 const MAX_UINT32 = 0xffffffff;
 const MAX_JSON_PAYLOAD_BYTES = MAX_SUMMARY_BYTES - 1; // Reserve 1 byte for trailing LF
@@ -46,6 +65,36 @@ const MAX_ATTRIBUTES_JSON_BYTES = 4096;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_TARGET_EXTS = new Set(['.js', '.cjs']);
 const ALLOWED_CATEGORIES = new Set(['all', ...Object.keys(CATEGORIES)]);
+const ALLOWED_ADVERSARIAL_SLICES = new Set(['all', ...ADVERSARIAL_SLICES]);
+const ALLOWED_DATASET_ACTIONS = new Set(['status', 'query']);
+const CISA_KEV_EPSS_SLICES = new Set(['kev', 'epss', 'cve', 'cwe']);
+const DATASET_VALIDATION_CODES = new Set([
+  'INVALID_DATASET_ID',
+  'UNKNOWN_DATASET',
+  'INVALID_DATASET_VERSION',
+  'INVALID_SLICE',
+  'INVALID_CVE',
+  'INVALID_CWE',
+  'INVALID_QUERY',
+  'INVALID_LIMIT',
+  'INVALID_PATH',
+  'INVALID_CONFIG_DIR',
+  'SYMLINK_REJECTED',
+  'PATH_TRAVERSAL',
+]);
+const SARIF_VALIDATION_CODES = new Set([
+  'INVALID_PATH',
+  'SYMLINK_REJECTED',
+  'PATH_TRAVERSAL',
+  'NOT_REGULAR_FILE',
+  'FILE_NOT_FOUND',
+  'SIZE_EXCEEDED',
+  'INVALID_JSON',
+  'INVALID_SARIF',
+  'UNSUPPORTED_SARIF_VERSION',
+  'INVALID_FINDING',
+  'INVALID_OUT_DIR',
+]);
 const ALLOWED_STREAMS = new Set(['downstream', 'upstream']);
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const SAFE_CHECKS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:,[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
@@ -63,13 +112,40 @@ class CliUsageError extends Error {
 }
 
 class CliValidationError extends Error {
-  constructor(message, details = null) {
+  constructor(message, details = null, code = 'VALIDATION_ERROR', exitCode = 2) {
     super(message);
     this.name = 'CliValidationError';
-    this.exitCode = 2;
-    this.code = 'VALIDATION_ERROR';
+    this.exitCode = exitCode;
+    this.code = code;
     this.details = details;
   }
+}
+
+function rethrowDomainError(err) {
+  if (err instanceof CliUsageError || err instanceof CliValidationError) {
+    throw err;
+  }
+  if (err instanceof StaticGateAuditError) {
+    throw err;
+  }
+  if (err instanceof DatasetError) {
+    const exitCode = DATASET_VALIDATION_CODES.has(err.code) ? 2 : 1;
+    throw new CliValidationError(err.message, null, err.code || 'DATASET_ERROR', exitCode);
+  }
+  if (err instanceof SarifBridgeError) {
+    const exitCode = SARIF_VALIDATION_CODES.has(err.code) ? 2 : 1;
+    throw new CliValidationError(err.message, null, err.code || 'SARIF_ERROR', exitCode);
+  }
+  throw err;
+}
+
+function formatSafeCliOutPath(absPath, cwd) {
+  const rel = path.relative(cwd, absPath).split(path.sep).join('/');
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !findSensitiveViolation(rel)) {
+    return rel;
+  }
+  const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'output.json';
+  return findSensitiveViolation(base) ? 'redacted.json' : base;
 }
 
 function readPackageVersion() {
@@ -220,14 +296,16 @@ function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
   if (Buffer.byteLength(line, 'utf8') > limit) {
     obj.truncated = true;
     // Drop optional bulky fields first if present.
-    for (const dropKey of ['plan', 'metrics', 'cleanup', 'details', 'allowedFlags', 'subcommands', 'toolVersion', 'cargoFuzz']) {
+    for (const dropKey of ['plan', 'metrics', 'cleanup', 'details', 'allowedFlags', 'subcommands', 'toolVersion', 'cargoFuzz', 'dataset']) {
       if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
       if (Object.prototype.hasOwnProperty.call(obj, dropKey)) {
         delete obj[dropKey];
       }
     }
-    while (Array.isArray(obj.minimalReproducers) && obj.minimalReproducers.length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
-      obj.minimalReproducers = obj.minimalReproducers.slice(0, -1);
+    for (const arrKey of ['minimalReproducers', 'findings', 'reproducers', 'records']) {
+      while (Array.isArray(obj[arrKey]) && obj[arrKey].length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
+        obj[arrKey] = obj[arrKey].slice(0, -1);
+      }
     }
     for (const trimKey of ['error', 'reason', 'installHint', 'usage', 'rawLogPath']) {
       if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
@@ -510,11 +588,13 @@ const COMMON_FLAGS = [
 const SUBCOMMAND_SPECS = new Map([
   ['fuzz', {
     summary: 'Run seeded hostile payload fuzzing with delta-debugging fault shrinking',
-    usage: 'edgelord-chaos fuzz [--target <module.js>] [--category <all|csv>] [--seed <uint32>] [--shrink|--no-shrink] [--shrink-steps <1..4096>] [--cargo-fuzz-target <name>] [--cargo-fuzz-runs <int>] [--dry-run] [--out <path>] [--json]',
+    usage: 'edgelord-chaos fuzz [--target <module.js>] [--category <all|csv>] [--dataset-slice <slice>] [--dataset-limit <1..256>] [--seed <uint32>] [--shrink|--no-shrink] [--shrink-steps <1..4096>] [--cargo-fuzz-target <name>] [--cargo-fuzz-runs <int>] [--dry-run] [--out <path>] [--json]',
     flags: buildFlagMap([
       ...COMMON_FLAGS,
       ['--target', { type: 'string', key: 'target' }],
       ['--category', { type: 'string', key: 'category' }],
+      ['--dataset-slice', { type: 'string', key: 'datasetSlice' }],
+      ['--dataset-limit', { type: 'string', key: 'datasetLimit' }],
       ['--seed', { type: 'string', key: 'seed' }],
       ['--shrink', { type: 'boolean', key: 'shrink' }],
       ['--no-shrink', { type: 'boolean', key: 'noShrink' }],
@@ -598,6 +678,42 @@ const SUBCOMMAND_SPECS = new Map([
       ['--dry-run', { type: 'boolean', key: 'dryRun' }],
     ]),
   }],
+  ['datasets', {
+    summary: 'Inspect status or query SHA-256-verified offline Crew datasets (zero network I/O)',
+    usage: 'edgelord-chaos datasets <status|query> [--dataset <id>] [--slice <name>] [--cve <id>] [--cwe <id>] [--query <text>] [--limit <1..100>] [--offset <n>] [--out <path>] [--json]',
+    maxPositionals: 1,
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--dataset', { type: 'string', key: 'dataset' }],
+      ['--slice', { type: 'string', key: 'slice' }],
+      ['--cve', { type: 'string', key: 'cve' }],
+      ['--cwe', { type: 'string', key: 'cwe' }],
+      ['--query', { type: 'string', key: 'query' }],
+      ['--limit', { type: 'string', key: 'limit' }],
+      ['--offset', { type: 'string', key: 'offset' }],
+    ]),
+  }],
+  ['sarif-intake', {
+    summary: 'Ingest TinFoil SARIF v2.1.0 reports, prioritize via KEV/EPSS/CWE, generate reproducers & inbox faults',
+    usage: 'edgelord-chaos sarif-intake <sarif-path> [--confirmed-only] [--emit-reproducers] [--write-inbox] [--out <path>] [--json]',
+    maxPositionals: 1,
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--confirmed-only', { type: 'boolean', key: 'confirmedOnly' }],
+      ['--emit-reproducers', { type: 'boolean', key: 'emitReproducers' }],
+      ['--write-inbox', { type: 'boolean', key: 'writeInbox' }],
+    ]),
+  }],
+  ['audit-diff', {
+    summary: 'Run deterministic static Gate 2 / Source DLP / secret / unsafe-code / DOM-XSS diff auditor',
+    usage: 'edgelord-chaos audit-diff [--files <csv>] [--base <git-ref>] [--out <path>] [--json]',
+    maxPositionals: 0,
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--files', { type: 'repeatable', key: 'files' }],
+      ['--base', { type: 'string', key: 'base' }],
+    ]),
+  }],
 ]);
 
 const SUBCOMMAND_NAMES = Object.freeze([...SUBCOMMAND_SPECS.keys()]);
@@ -616,6 +732,8 @@ function parseSubcommandArgs(subcommand, args) {
 
   const parsed = Object.create(null);
   const allowedFlags = [...spec.flags.keys()];
+  const maxPositionals = Number.isInteger(spec.maxPositionals) ? spec.maxPositionals : 0;
+  const positionals = [];
 
   for (let i = 0; i < args.length; i++) {
     const rawToken = args[i];
@@ -629,6 +747,10 @@ function parseSubcommandArgs(subcommand, args) {
       });
     }
     if (!rawToken.startsWith('-')) {
+      if (positionals.length < maxPositionals) {
+        positionals.push(rawToken);
+        continue;
+      }
       throw new CliUsageError(
         `Unexpected positional argument "${sanitizeBrief(rawToken, 48)}" for subcommand "${subcommand}"`,
         { subcommand, allowedFlags }
@@ -689,6 +811,10 @@ function parseSubcommandArgs(subcommand, args) {
     }
   }
 
+  if (positionals.length > 0) {
+    parsed._positionals = positionals;
+  }
+
   return parsed;
 }
 
@@ -702,12 +828,15 @@ function formatRootHelpText() {
     '  edgelord-chaos <subcommand> [options]',
     '',
     'Subcommands:',
-    '  fuzz       Hostile payload fuzzing (5-rung corpus + ddmin shrinking)',
-    '  race       Concurrent TOCTOU race storm & retry-storm runner',
-    '  crash-sim  Mid-write truncation, stale .tmp/.lock & 3x replay idempotency chaos',
-    '  openapi    Loopback-only OpenAPI property fuzzing (schemathesis)',
-    '  toxiproxy  Loopback-only network fault injection profiles (toxiproxy-cli)',
-    '  load       Loopback-only load spikes (k6 / vegeta)',
+    '  fuzz          Hostile payload fuzzing (5-rung corpus + dataset slices + ddmin shrinking)',
+    '  race          Concurrent TOCTOU race storm & retry-storm runner',
+    '  crash-sim     Mid-write truncation, stale .tmp/.lock & 3x replay idempotency chaos',
+    '  openapi       Loopback-only OpenAPI property fuzzing (schemathesis)',
+    '  toxiproxy     Loopback-only network fault injection profiles (toxiproxy-cli)',
+    '  load          Loopback-only load spikes (k6 / vegeta)',
+    '  datasets      Offline SHA-256-verified dataset status & bounded queries (zero network)',
+    '  sarif-intake  TinFoil SARIF v2.1.0 triage, reproducer generation & inbox writer',
+    '  audit-diff    Deterministic static Gate 2 / DLP / secret / DOM-XSS diff auditor',
     '',
     'Global Options:',
     '  -h, --help      Show usage (pass after a subcommand for subcommand options)',
@@ -749,7 +878,22 @@ async function handleFuzz(opts, ctx) {
   const shrinkMaxSteps = opts.shrinkSteps !== undefined
     ? parseStrictIntRange(opts.shrinkSteps, '--shrink-steps', 1, 4096)
     : undefined;
-  const categories = opts.category !== undefined ? parseCategoriesFlag(opts.category) : 'all';
+  const categories = opts.category !== undefined ? parseCategoriesFlag(opts.category) : undefined;
+  let datasetSlice;
+  if (opts.datasetSlice !== undefined) {
+    const normSlice = String(opts.datasetSlice).trim().toLowerCase();
+    if (!normSlice || normSlice.includes('\0') || normSlice.includes('..') || /[\\/]/.test(normSlice) || !ALLOWED_ADVERSARIAL_SLICES.has(normSlice)) {
+      throw new CliValidationError(
+        `Invalid --dataset-slice "${sanitizeBrief(opts.datasetSlice, 32)}": allowed [${[...ALLOWED_ADVERSARIAL_SLICES].join(', ')}]`,
+        null,
+        'INVALID_SLICE'
+      );
+    }
+    datasetSlice = normSlice;
+  }
+  const datasetLimit = opts.datasetLimit !== undefined
+    ? parseStrictIntRange(opts.datasetLimit, '--dataset-limit', 1, MAX_DATASET_SAMPLE_LIMIT)
+    : undefined;
   const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
 
   let cargoFuzzTarget;
@@ -789,16 +933,23 @@ async function handleFuzz(opts, ctx) {
     }
   }
 
-  const rawReport = await runPayloadFuzz({
-    ...targetOpts,
-    categories,
-    seed,
-    shrink,
-    ...(shrinkMaxSteps !== undefined ? { shrinkMaxSteps } : {}),
-    ...(cargoFuzzTarget ? { cargoFuzzTarget, cargoFuzzRuns, dryRun: Boolean(opts.dryRun) } : {}),
-    cwd: ctx.cwd,
-    env: ctx.env,
-  });
+  let rawReport;
+  try {
+    rawReport = await runPayloadFuzz({
+      ...targetOpts,
+      ...(categories !== undefined ? { categories } : {}),
+      ...(datasetSlice !== undefined ? { datasetSlice } : {}),
+      ...(datasetLimit !== undefined ? { datasetLimit } : {}),
+      seed,
+      shrink,
+      ...(shrinkMaxSteps !== undefined ? { shrinkMaxSteps } : {}),
+      ...(cargoFuzzTarget ? { cargoFuzzTarget, cargoFuzzRuns, dryRun: Boolean(opts.dryRun) } : {}),
+      cwd: ctx.cwd,
+      env: ctx.env,
+    });
+  } catch (err) {
+    rethrowDomainError(err);
+  }
 
   return compactSummary(rawReport, {
     cwd: ctx.cwd,
@@ -1076,6 +1227,167 @@ async function handleLoad(opts, ctx) {
   }
 }
 
+async function handleDatasets(opts, ctx) {
+  const rawAction = Array.isArray(opts._positionals) ? opts._positionals[0] : undefined;
+  if (!rawAction || !rawAction.trim()) {
+    throw new CliUsageError('Missing action for datasets: expected "status" or "query"', {
+      subcommand: 'datasets',
+      actions: [...ALLOWED_DATASET_ACTIONS],
+    });
+  }
+  const action = rawAction.trim().toLowerCase();
+  if (!ALLOWED_DATASET_ACTIONS.has(action)) {
+    throw new CliUsageError(`Unknown datasets action "${sanitizeBrief(rawAction, 32)}": expected "status" or "query"`, {
+      subcommand: 'datasets',
+      actions: [...ALLOWED_DATASET_ACTIONS],
+    });
+  }
+
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  if (action === 'status') {
+    for (const [key, flag] of [
+      ['slice', '--slice'],
+      ['cve', '--cve'],
+      ['cwe', '--cwe'],
+      ['query', '--query'],
+      ['limit', '--limit'],
+      ['offset', '--offset'],
+    ]) {
+      if (opts[key] !== undefined) {
+        throw new CliUsageError(`Flag ${flag} is only valid with "datasets query", not "datasets status"`, {
+          subcommand: 'datasets',
+        });
+      }
+    }
+
+    try {
+      const datasetId = opts.dataset !== undefined ? validateDatasetId(opts.dataset) : undefined;
+      const statusRes = getDatasetStatus({
+        ...(datasetId ? { datasetId } : {}),
+        env: ctx.env,
+      });
+      const hasInvalid = Array.isArray(statusRes.datasets) && statusRes.datasets.some((d) => d && d.valid === false);
+      const payload = {
+        kind: 'datasets-status',
+        status: hasInvalid ? 'FAULT' : 'BULLETPROOF',
+        ...statusRes,
+      };
+      if (outPath) {
+        writeAtomicNoFollow(outPath, JSON.stringify(payload, null, 2) + '\n', 'datasets status report', 0o600);
+        payload.outPath = formatSafeCliOutPath(outPath, ctx.cwd);
+      }
+      return payload;
+    } catch (err) {
+      rethrowDomainError(err);
+    }
+  }
+
+  // action === 'query'
+  for (const [key, flag] of [
+    ['dataset', '--dataset'],
+    ['slice', '--slice'],
+    ['cve', '--cve'],
+    ['cwe', '--cwe'],
+    ['query', '--query'],
+  ]) {
+    if (opts[key] !== undefined && !String(opts[key]).trim()) {
+      throw new CliUsageError(`Invalid ${flag}: expected non-empty value`, { subcommand: 'datasets' });
+    }
+  }
+  const limit = opts.limit !== undefined
+    ? parseStrictIntRange(opts.limit, '--limit', 1, MAX_QUERY_LIMIT)
+    : undefined;
+  const offset = opts.offset !== undefined
+    ? parseStrictIntRange(opts.offset, '--offset', 0, 1000000)
+    : undefined;
+
+  let datasetId;
+  try {
+    if (opts.dataset !== undefined) {
+      datasetId = validateDatasetId(opts.dataset);
+    } else if (
+      opts.cve !== undefined ||
+      (typeof opts.slice === 'string' && CISA_KEV_EPSS_SLICES.has(opts.slice.trim().toLowerCase()))
+    ) {
+      datasetId = 'cisa-kev-epss';
+    } else {
+      datasetId = 'adversarial-seclists-blns';
+    }
+
+    return queryDataset(datasetId, {
+      ...(opts.slice !== undefined ? { slice: opts.slice } : {}),
+      ...(opts.cve !== undefined ? { cve: opts.cve } : {}),
+      ...(opts.cwe !== undefined ? { cwe: opts.cwe } : {}),
+      ...(opts.query !== undefined ? { query: opts.query } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+      ...(outPath !== undefined ? { outPath } : {}),
+      cwd: ctx.cwd,
+      env: ctx.env,
+      maxBytes: MAX_SUMMARY_BYTES,
+    });
+  } catch (err) {
+    rethrowDomainError(err);
+  }
+}
+
+async function handleSarifIntake(opts, ctx) {
+  const sarifPath = Array.isArray(opts._positionals) ? opts._positionals[0] : undefined;
+  if (!sarifPath || !sarifPath.trim()) {
+    throw new CliUsageError('Missing required <sarif-path> argument for sarif-intake', {
+      subcommand: 'sarif-intake',
+    });
+  }
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+
+  try {
+    return ingestSarifToInbox(sarifPath, {
+      cwd: ctx.cwd,
+      env: ctx.env,
+      confirmedOnly: Boolean(opts.confirmedOnly),
+      emitReproducers: Boolean(opts.emitReproducers),
+      writeInbox: Boolean(opts.writeInbox),
+      ...(outPath !== undefined ? { outPath } : {}),
+      maxBytes: MAX_SUMMARY_BYTES,
+    });
+  } catch (err) {
+    rethrowDomainError(err);
+  }
+}
+
+async function handleAuditDiff(opts, ctx) {
+  const hasFiles = Array.isArray(opts.files) && opts.files.length > 0;
+  if (hasFiles && opts.base !== undefined) {
+    throw new CliUsageError('Conflicting flags: --files and --base cannot both be set', {
+      subcommand: 'audit-diff',
+    });
+  }
+  if (opts.base !== undefined && !String(opts.base).trim()) {
+    throw new CliUsageError('Invalid --base: expected non-empty git ref', { subcommand: 'audit-diff' });
+  }
+  const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;
+  const filesCsv = hasFiles ? opts.files.join(',') : undefined;
+  if (hasFiles && !filesCsv.split(',').some((s) => s.trim())) {
+    throw new CliUsageError('Invalid --files: expected non-empty comma-separated file list', {
+      subcommand: 'audit-diff',
+    });
+  }
+
+  try {
+    return auditDiff({
+      ...(filesCsv !== undefined ? { files: filesCsv } : {}),
+      ...(opts.base !== undefined ? { base: opts.base } : {}),
+      ...(outPath !== undefined ? { outPath } : {}),
+      cwd: ctx.cwd,
+      env: ctx.env,
+      maxBytes: MAX_SUMMARY_BYTES,
+    });
+  } catch (err) {
+    rethrowDomainError(err);
+  }
+}
+
 const SUBCOMMAND_HANDLERS = new Map([
   ['fuzz', handleFuzz],
   ['race', handleRace],
@@ -1083,6 +1395,9 @@ const SUBCOMMAND_HANDLERS = new Map([
   ['openapi', handleOpenapi],
   ['toxiproxy', handleToxiproxy],
   ['load', handleLoad],
+  ['datasets', handleDatasets],
+  ['sarif-intake', handleSarifIntake],
+  ['audit-diff', handleAuditDiff],
 ]);
 
 /**

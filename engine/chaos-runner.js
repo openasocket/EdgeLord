@@ -28,11 +28,17 @@ const {
   findSensitiveViolation,
   recordCampaign,
 } = require('../hooks/campaign');
+const {
+  DatasetError,
+  getFuzzVectorsForSlice,
+} = require('./datasets');
 
 const MAX_SUMMARY_BYTES = 8192;
 const DEFAULT_SEED = 0x5eed1337;
 const DEFAULT_SHRINK_STEPS = 128;
 const MAX_SHRINK_STEPS = 4096;
+const DEFAULT_DATASET_SAMPLE_LIMIT = 32;
+const MAX_DATASET_SAMPLE_LIMIT = 256;
 const MAX_REPRODUCER_PREVIEW_CHARS = 240;
 const MAX_REPRODUCERS_IN_SUMMARY = 16;
 const STALE_DEAD_PID = 999999999;
@@ -70,6 +76,12 @@ const CATEGORY_TO_RUNG = Object.freeze({
   prompt: 5,
   external: 2,
   custom: 2,
+  seclists: 2,
+  'payloads-all-the-things': 2,
+  blns: 1,
+  'unicode-confusables': 2,
+  'owasp-asvs-v5': 2,
+  'mitre-cwe-top25': 2,
 });
 
 function getCategoryRung(category) {
@@ -1719,8 +1731,11 @@ async function runPayloadFuzz(options = {}) {
   const shouldShrink = opts.shrink !== false;
   const shrinkMaxSteps = Math.max(1, Math.min(MAX_SHRINK_STEPS, Math.floor(Number(opts.shrinkMaxSteps) || DEFAULT_SHRINK_STEPS)));
 
-  // Collect vectors from requested categories + optional external vector batches.
+  // Collect vectors from requested categories, optional on-demand datasetSlice, and external vector batches.
   const entries = [];
+  const hasDatasetSlice = opts.datasetSlice !== undefined && opts.datasetSlice !== null;
+  const hasExplicitCategories = opts.categories !== undefined || opts.category !== undefined;
+
   if (Array.isArray(opts.vectors)) {
     for (const v of opts.vectors) {
       if (v && typeof v === 'object' && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, 'vector') && typeof v.category === 'string') {
@@ -1729,7 +1744,7 @@ async function runPayloadFuzz(options = {}) {
         entries.push({ category: 'custom', vector: v });
       }
     }
-  } else {
+  } else if (hasExplicitCategories || !hasDatasetSlice || opts.includeCorpus === true) {
     const rawCats = opts.categories || opts.category || 'all';
     const catList = Array.isArray(rawCats)
       ? rawCats.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
@@ -1741,6 +1756,69 @@ async function runPayloadFuzz(options = {}) {
       const vecs = Object.prototype.hasOwnProperty.call(CATEGORIES, cat) ? CATEGORIES[cat] : [];
       for (const v of vecs) entries.push({ category: cat, vector: v });
     }
+  }
+
+  let datasetMeta = null;
+  if (hasDatasetSlice) {
+    if (typeof opts.datasetSlice !== 'string' || !opts.datasetSlice.trim()) {
+      throw new DatasetError('INVALID_SLICE', 'datasetSlice must be a non-empty string');
+    }
+    const rawDsLimit = opts.datasetLimit !== undefined ? opts.datasetLimit : opts.datasetSampleLimit;
+    let datasetSampleLimit = DEFAULT_DATASET_SAMPLE_LIMIT;
+    if (rawDsLimit !== undefined && rawDsLimit !== null) {
+      const parsedLimit = Number(rawDsLimit);
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+        throw new DatasetError('INVALID_LIMIT', `datasetLimit must be an integer in [1, ${MAX_DATASET_SAMPLE_LIMIT}]`);
+      }
+      datasetSampleLimit = Math.max(1, Math.min(MAX_DATASET_SAMPLE_LIMIT, Math.floor(parsedLimit)));
+    }
+
+    // Resolve offline SHA-256-verified dataset slice on demand (fail-closed on tampered checksums/symlinks;
+    // falls back cleanly to hooks/corpus.js when unsynced or when a reference-only slice yields 0 vectors).
+    const sliceData = getFuzzVectorsForSlice(opts.datasetSlice, {
+      limit: MAX_DATASET_SAMPLE_LIMIT,
+      env: opts.env,
+      ...(opts.datasetsRoot !== undefined ? { datasetsRoot: opts.datasetsRoot } : {}),
+    });
+
+    const availableVectors = Array.isArray(sliceData.vectors) ? sliceData.vectors : [];
+    let sampledCount = 0;
+    let fallbackToCorpus = false;
+
+    if (availableVectors.length > 0) {
+      const sampled = availableVectors.length > datasetSampleLimit
+        ? rng.shuffle(availableVectors).slice(0, datasetSampleLimit)
+        : availableVectors;
+      for (const v of sampled) {
+        entries.push({ category: sliceData.slice, vector: v });
+      }
+      sampledCount = sampled.length;
+    } else {
+      fallbackToCorpus = true;
+      const corpusPool = [];
+      for (const cat of Object.keys(CATEGORIES)) {
+        for (const v of CATEGORIES[cat]) {
+          corpusPool.push({ category: cat, vector: v });
+        }
+      }
+      const sampledCorpus = rng.shuffle(corpusPool).slice(0, datasetSampleLimit);
+      for (const item of sampledCorpus) {
+        entries.push(item);
+      }
+      sampledCount = sampledCorpus.length;
+    }
+
+    datasetMeta = {
+      datasetId: sliceData.datasetId,
+      slice: sliceData.slice,
+      source: fallbackToCorpus ? 'builtin-fallback' : sliceData.source,
+      synced: sliceData.synced,
+      version: sliceData.version || 'builtin-fallback',
+      sampled: sampledCount,
+      available: availableVectors.length,
+      syncHint: sliceData.syncHint,
+      ...(fallbackToCorpus ? { fallbackToCorpus: true } : {}),
+    };
   }
 
   const externalBatch = Array.isArray(opts.externalVectors)
@@ -1914,12 +1992,13 @@ async function runPayloadFuzz(options = {}) {
 
   if (opts.record === true && opts.workspaceRoot && !opts.dryRun) {
     try {
+      const sliceFlag = datasetMeta ? ` --dataset-slice ${datasetMeta.slice}` : '';
       recordCampaign(opts.workspaceRoot, {
         id,
         targetBoundary: opts.targetBoundary || 'engine/chaos-runner.js->serde,fs',
         vector: `Seeded payload fuzz (${orderedEntries.length} vectors, seed=${seed})`,
         outcome: totalFaults > 0 ? 'fault' : 'blocked',
-        reproducer: `node engine/cli.js fuzz --seed ${seed} --json`,
+        reproducer: `node engine/cli.js fuzz${sliceFlag} --seed ${seed} --json`,
       });
     } catch { /* best-effort campaign recording */ }
   }
@@ -1939,6 +2018,7 @@ async function runPayloadFuzz(options = {}) {
     })),
     minimalReproducers,
     results: enrichedResults,
+    ...(datasetMeta ? { dataset: datasetMeta } : {}),
     ...(cargoFuzz ? { cargoFuzz } : {}),
     elapsedMs: Date.now() - startedAt,
   };
@@ -2152,10 +2232,20 @@ function compactSummary(report = {}, options = {}) {
     truncated,
   };
 
-  // Preserve compact optional fields when relevant (e.g. tool-missing / dry-run / cargoFuzz).
+  // Preserve compact optional fields when relevant (e.g. tool-missing / dry-run / dataset / cargoFuzz).
   if (src.tool) summary.tool = deepSanitizeString(String(src.tool), 48);
   if (src.installHint) summary.installHint = deepSanitizeString(String(src.installHint), 160);
   if (src.reason) summary.reason = deepSanitizeString(String(src.reason), 200);
+  if (src.dataset && typeof src.dataset === 'object') {
+    summary.dataset = {
+      datasetId: deepSanitizeString(String(src.dataset.datasetId || 'adversarial-seclists-blns'), 48),
+      slice: deepSanitizeString(String(src.dataset.slice || 'all'), 48),
+      source: deepSanitizeString(String(src.dataset.source || 'builtin-fallback'), 32),
+      synced: Boolean(src.dataset.synced),
+      sampled: Math.max(0, Math.floor(Number(src.dataset.sampled) || 0)),
+      ...(src.dataset.fallbackToCorpus ? { fallbackToCorpus: true } : {}),
+    };
+  }
   if (src.cargoFuzz && typeof src.cargoFuzz === 'object') {
     summary.cargoFuzz = {
       status: deepSanitizeString(String(src.cargoFuzz.status || 'unknown'), 32),
@@ -2186,7 +2276,7 @@ function compactSummary(report = {}, options = {}) {
     }
 
     // Pass 3: drop optional metadata fields if still over budget.
-    for (const optKey of ['cargoFuzz', 'reason', 'installHint', 'tool']) {
+    for (const optKey of ['cargoFuzz', 'dataset', 'reason', 'installHint', 'tool']) {
       if (measure() <= maxBytes) break;
       delete summary[optKey];
     }
@@ -2221,6 +2311,9 @@ function compactSummary(report = {}, options = {}) {
         summary[key] = '[redacted]';
       }
     }
+    if (summary.dataset && findSensitiveViolation(JSON.stringify(summary.dataset))) {
+      delete summary.dataset;
+    }
     if (summary.cargoFuzz && findSensitiveViolation(JSON.stringify(summary.cargoFuzz))) {
       delete summary.cargoFuzz;
     }
@@ -2235,6 +2328,8 @@ module.exports = {
   MAX_SUMMARY_BYTES,
   DEFAULT_SEED,
   DEFAULT_SHRINK_STEPS,
+  DEFAULT_DATASET_SAMPLE_LIMIT,
+  MAX_DATASET_SAMPLE_LIMIT,
   DANGEROUS_ENV_EXACT,
   CATEGORY_TO_RUNG,
   scrubChildEnv,
