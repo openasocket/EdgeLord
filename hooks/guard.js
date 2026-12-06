@@ -670,6 +670,10 @@ function findUnsafe(text, list) {
   return null;
 }
 
+function findUnsafeCode(text) {
+  return findUnsafe(String(text || ''), UNSAFE_CODE);
+}
+
 function payload(tool, input) {
   const i = input || {};
   switch (normalizeTool(tool)) {
@@ -859,6 +863,7 @@ module.exports = {
   isLuhnValid,
   findSourceDlpViolation,
   findDynamicInnerHtml,
+  findUnsafeCode,
   findVibesTamper,
   findCrewStoreTamper,
   findMemoryPolicyViolation,
