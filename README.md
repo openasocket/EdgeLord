@@ -410,7 +410,7 @@ python3 scripts/build-assets.py --persona ron|ronica
 
 ## License & Crew Universe Links
 
-- **License:** [MIT](./LICENSE)
+- **License:** AGPL-3.0-only — see [LICENSE](./LICENSE). Commercial dual-licensing for proprietary or closed-source use is available via [thecrewis.here](https://thecrewis.here).
 - **Crew Universe:** [thecrewis.here](https://thecrewis.here) · [thecrewis.here/edgelord](https://thecrewis.here/edgelord)
 - **Documentation & Contracts:** [`INSTALL.md`](./INSTALL.md) · [`AGENTS.md`](./AGENTS.md) · [`SPEC.md`](./SPEC.md) · [`CREW_PROTOCOL.md`](./CREW_PROTOCOL.md) · [`crew-persona.json`](./crew-persona.json)
 

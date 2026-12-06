@@ -15,7 +15,7 @@ EdgeLord/
 ├── AGENTS.md                        # <= 110 line core EdgeLord ruleset (matches skills/edgelord/SKILL.md body)
 ├── README.md                        # Product documentation, badge, 3 branches, 3 gates, install guide
 ├── INSTALL.md                       # 9-harness installation, upgrade & troubleshooting guide
-├── LICENSE                          # MIT license
+├── LICENSE                          # GNU AGPL-3.0-only license
 ├── SPEC.md                          # This Maestro engineering specification
 ├── CREW_PROTOCOL.md                 # 13-Persona Crew Universe + §4.5 dynamic DomainCraft personas protocol & memory spec
 ├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.1.11")
