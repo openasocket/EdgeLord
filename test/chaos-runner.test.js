@@ -23,6 +23,7 @@ const {
   runToxiproxyFault,
   runLocalLoadSpike,
 } = require('../engine/loopback-faults');
+const { serializeBoundedJson } = require('../engine/cli');
 const {
   assertNoAncestorSymlinks,
   readRegularFileBounded,
@@ -888,5 +889,187 @@ test('8. engine/cli.js --dry-run --json (openapi, toxiproxy, load) and crash-sim
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(emptyBin, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Phase 1 red-team & code-review hardening regressions (F1.1-F6.2)
+// ---------------------------------------------------------------------------
+test('9. Phase 1 red-team hardening: option injection, redirect egress, id/path traversal, symlink reader, OPSEC/byte caps, and proto/shrink guards', async () => {
+  const tmp = makeTmpDir('edgelord-p1-hardening-');
+  const schemaPath = path.join(ROOT, 'SPEC.md');
+  try {
+    // F1.1 & W1.2: leading-dash CLI option injection blocked on --cargo-fuzz-target and --checks
+    const dashTarget = runCliSubprocess(['fuzz', '--cargo-fuzz-target=--fuzz-dir', '--dry-run', '--json'], { cwd: tmp });
+    assert.strictEqual(dashTarget.status, 2);
+    const dotDotTarget = runCliSubprocess(['fuzz', '--cargo-fuzz-target=a..b', '--dry-run', '--json'], { cwd: tmp });
+    assert.strictEqual(dotDotTarget.status, 2);
+    const dashChecks = runCliSubprocess(['openapi', '--schema', schemaPath, '--base-url', 'http://127.0.0.1:8080', '--checks=--help', '--dry-run', '--json'], { cwd: tmp });
+    assert.strictEqual(dashChecks.status, 2);
+
+    // W2.1 / W3.2: proxy & language-runtime env vars scrubbed
+    const scrubbed = scrubChildEnv({
+      HTTP_PROXY: 'http://proxy.internal:8080',
+      HTTPS_PROXY: 'http://proxy.internal:8443',
+      ALL_PROXY: 'socks5://proxy.internal:1080',
+      NO_PROXY: '*',
+      LD_AUDIT: '/tmp/audit.so',
+      PYTHONPATH: '/tmp/py',
+      PYTHONSTARTUP: '/tmp/startup.py',
+      RUSTC_WRAPPER: '/tmp/rustc-wrap',
+      RUSTC_WORKSPACE_WRAPPER: '/tmp/rustc-ws-wrap',
+      PATH: '/usr/bin',
+    });
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'LD_AUDIT', 'PYTHONPATH', 'PYTHONSTARTUP', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER']) {
+      assert.strictEqual(scrubbed[k], undefined, `scrubChildEnv must strip ${k}`);
+    }
+    assert.strictEqual(scrubbed.PATH, '/usr/bin');
+
+    // F3.1: k6 and vegeta disable HTTP 3xx redirect following off loopback
+    const k6Dry = await runLocalLoadSpike({ tool: 'k6', targetUrl: 'http://127.0.0.1:8080/health', dryRun: true, writeRawLog: false, cwd: tmp });
+    assert.strictEqual(k6Dry.plan.maxRedirects, 0);
+    const vegDry = await runLocalLoadSpike({ tool: 'vegeta', targetUrl: 'http://127.0.0.1:8080/health', dryRun: true, writeRawLog: false, cwd: tmp });
+    assert.strictEqual(vegDry.plan.maxRedirects, 0);
+    const redIdx = vegDry.plan.args.indexOf('-redirects');
+    assert.ok(redIdx >= 0 && vegDry.plan.args[redIdx + 1] === '-1', 'vegeta attack must pass -redirects -1');
+
+    // F4.1: hostile opts.id traversal rejected fail-closed
+    await assert.rejects(
+      () => runSchemathesisFuzz({ id: '../../escape', schemaPath, baseUrl: 'http://127.0.0.1:8080', dryRun: true, writeRawLog: false, cwd: tmp }),
+      /Invalid run id/i
+    );
+
+    // F4.2: relative outPath resolves against opts.cwd (not process.cwd())
+    const relOpenApi = await runSchemathesisFuzz({
+      schemaPath,
+      baseUrl: 'http://127.0.0.1:8080',
+      outPath: path.join('sub', 'out.json'),
+      cwd: tmp,
+      dryRun: true,
+      writeRawLog: false,
+    });
+    assert.ok(
+      relOpenApi.plan.args.some((a) => a.includes('sub/') && a.endsWith('-schemathesis.json')),
+      'relative outPath should resolve inside opts.cwd/sub'
+    );
+
+    // F4.3: default crash-sim reader refuses symlinks via O_NOFOLLOW before reading
+    const realFile = path.join(tmp, 'secret.json');
+    const linkFile = path.join(tmp, 'link.json');
+    fs.writeFileSync(realFile, '{"ok":true}\n', 'utf8');
+    fs.symlinkSync(realFile, linkFile);
+    const chaosSource = fs.readFileSync(path.join(ROOT, 'engine', 'chaos-runner.js'), 'utf8');
+    const readerBlock = chaosSource.slice(
+      chaosSource.indexOf('function defaultFailClosedReader'),
+      chaosSource.indexOf('function defaultLockRecoveryHandler')
+    );
+    assert.ok(readerBlock.includes('readRegularBufferBounded('), 'defaultFailClosedReader must use readRegularBufferBounded');
+    assert.ok(!readerBlock.includes('fs.readFileSync('), 'defaultFailClosedReader must not call raw fs.readFileSync');
+    assert.throws(
+      () => readRegularFileBounded(linkFile, 4096, 'crash-sim symlink', tmp),
+      /symlink/i
+    );
+    // Also probe directly via compactSummary outPath outside cwd -> basename only (no fake .local/edgelord/ prefix)
+    const outsideDir = makeTmpDir('edgelord-outside-');
+    try {
+      const outsideOut = path.join(outsideDir, 'outside-report.json');
+      const outsideSummary = compactSummary(
+        { id: 'outside-01', status: 'BULLETPROOF', vectorsFired: 1, faults: 0 },
+        { cwd: tmp, outPath: outsideOut }
+      );
+      assert.strictEqual(outsideSummary.rawLogPath, 'outside-report.json');
+      assert.ok(fs.existsSync(outsideOut));
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // F5.1: serializeBoundedJson enforces hard <= limit even with OPSEC expansion, huge status, or multi-byte UTF-8
+    const ipPayload = { status: 'FAULT', id: 'f51' };
+    for (let i = 0; i < 36; i++) ipPayload[`k${i}`] = '1.1.1.1 '.repeat(26);
+    const outIp = serializeBoundedJson(ipPayload, MAX_SUMMARY_BYTES);
+    assert.ok(Buffer.byteLength(outIp, 'utf8') <= MAX_SUMMARY_BYTES);
+    assert.strictEqual(findSensitiveViolation(outIp), null);
+
+    const outHugeLeak = serializeBoundedJson({
+      status: 'FAULT',
+      id: 'f51b',
+      faults: 1,
+      vectorsFired: 1,
+      customHuge: Array(20).fill('🔥'.repeat(120)),
+      leakedIp: '10.0.0.1',
+    }, MAX_SUMMARY_BYTES);
+    assert.ok(Buffer.byteLength(outHugeLeak, 'utf8') <= MAX_SUMMARY_BYTES);
+    assert.strictEqual(findSensitiveViolation(outHugeLeak), null);
+
+    const outHugeStatus = serializeBoundedJson({ status: 'A'.repeat(9000) }, MAX_SUMMARY_BYTES);
+    assert.ok(Buffer.byteLength(outHugeStatus, 'utf8') <= MAX_SUMMARY_BYTES);
+
+    const outCjk = serializeBoundedJson({ status: 'error', id: 'x', error: '日'.repeat(120) }, 256);
+    assert.ok(Buffer.byteLength(outCjk, 'utf8') <= 256);
+
+    // F5.2: loopback URL path secrets redacted in both adapter dry-run and CLI stdout
+    const pathSecret = `ghp_${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4'}`;
+    const secOpenApi = await runSchemathesisFuzz({
+      schemaPath,
+      baseUrl: `http://127.0.0.1:8080/api/${pathSecret}`,
+      dryRun: true,
+      writeRawLog: false,
+      cwd: tmp,
+    });
+    assert.ok(!JSON.stringify(secOpenApi).includes(pathSecret), 'adapter must redact secret in loopback URL path');
+    const secCli = runCliSubprocess(
+      ['openapi', '--schema', schemaPath, '--base-url', `http://127.0.0.1:8080/api/${pathSecret}`, '--dry-run', '--json'],
+      { cwd: tmp }
+    );
+    assert.strictEqual(secCli.status, 0);
+    assert.ok(!secCli.stdout.includes(pathSecret), 'CLI stdout must not echo secret in loopback URL path');
+
+    // F5.3: compactSummary id space-to-underscore OPSEC bypass closed
+    const s53 = compactSummary(
+      { id: `ghp ${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4'}`, status: 'BULLETPROOF', vectorsFired: 1, faults: 0 },
+      { writeRawLog: false }
+    );
+    assert.strictEqual(findSensitiveViolation(JSON.stringify(s53), s53), null);
+
+    // F6.1: prototype-chain category lookups handled safely
+    const protoCat = await runPayloadFuzz({ categories: ['constructor'] });
+    assert.strictEqual(protoCat.vectorsFired, 0);
+    const protoRung = await runPayloadFuzz({ vectors: [{ category: 'constructor', vector: 'test' }] });
+    assert.strictEqual(protoRung.vectorOrder[0].rung, 2);
+
+    // F6.2: sync shrinkFaultInput never returns a candidate that fails predicateFn
+    const wsPred = (s) => typeof s === 'string' && s.includes(' ');
+    const s62 = shrinkFaultInput('  {"a": 1, "b": 2}  ', wsPred, { maxSteps: 64 });
+    assert.strictEqual(wsPred(s62.minimized), true, 'sync shrinkFaultInput must satisfy predicateFn');
+
+    // Sync throw-after-pollution attributed to polluting vector + arbitrary/toString pollution restored
+    const polluteThrow = await runPayloadFuzz({
+      vectors: [
+        { category: 'proto', vector: 'POLLUTE_AND_THROW' },
+        { category: 'proto', vector: 'POLLUTE_TOSTRING' },
+        { category: 'path', vector: 'INNOCENT' },
+      ],
+      seed: 1,
+      shrink: false,
+      targetFn: (v) => {
+        if (v === 'POLLUTE_AND_THROW') {
+          Object.prototype.customBadKey = true;
+          throw new Error('sync boom after pollution');
+        }
+        if (v === 'POLLUTE_TOSTRING') {
+          Object.prototype.toString = () => 'hijacked';
+          return { blocked: true };
+        }
+        return { blocked: true };
+      },
+    });
+    const outcomes = Object.fromEntries(polluteThrow.results.map((r) => [r.vector, r.outcome]));
+    assert.strictEqual(outcomes.POLLUTE_AND_THROW, 'fault');
+    assert.strictEqual(outcomes.POLLUTE_TOSTRING, 'fault');
+    assert.strictEqual(outcomes.INNOCENT, 'blocked');
+    assert.strictEqual(Object.prototype.customBadKey, undefined);
+    assert.strictEqual(({}).toString(), '[object Object]');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

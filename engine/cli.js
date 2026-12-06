@@ -16,6 +16,7 @@ const path = require('path');
 const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  readRegularFileBounded,
 } = require('../lib/fs-safe');
 const { CATEGORIES } = require('../hooks/corpus');
 const {
@@ -47,9 +48,9 @@ const ALLOWED_TARGET_EXTS = new Set(['.js', '.cjs']);
 const ALLOWED_CATEGORIES = new Set(['all', ...Object.keys(CATEGORIES)]);
 const ALLOWED_STREAMS = new Set(['downstream', 'upstream']);
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-const SAFE_CHECKS_RE = /^[A-Za-z0-9_,-]{1,256}$/;
+const SAFE_CHECKS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:,[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SAFE_CARGO_TARGET_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const SAFE_CARGO_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 class CliUsageError extends Error {
   constructor(message, details = null) {
@@ -74,7 +75,7 @@ class CliValidationError extends Error {
 function readPackageVersion() {
   try {
     const pkgPath = path.join(__dirname, '..', 'package.json');
-    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const raw = readRegularFileBounded(pkgPath, 256 * 1024, 'package.json');
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+/.test(parsed.version)) {
       return parsed.version;
@@ -125,14 +126,33 @@ function sanitizeJsonValue(value, depth = 0) {
   return sanitizeBrief(String(value), 120);
 }
 
-const LOOPBACK_URL_MASK_RE = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[A-Za-z0-9._~:/%-]*)?/gi;
+const LOOPBACK_URL_MASK_RE = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?=$|\/|\?|#|\s|["',)}\]])/gi;
 const LOOPBACK_ADDR_MASK_RE = /(?:\b127\.0\.0\.1(?::\d{1,5})?\b|\[::1\](?::\d{1,5})?)/g;
+
+function truncateUtf8Str(str, maxBytes) {
+  const s = String(str == null ? '' : str);
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  if (maxBytes <= 0) return '';
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(s.slice(0, mid), 'utf8') <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  let cut = lo;
+  if (cut > 0) {
+    const code = s.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return s.slice(0, cut);
+}
 
 function maskSafeLoopbackInPlan(value, depth = 0) {
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === 'string') {
     return value
-      .replace(LOOPBACK_URL_MASK_RE, '<loopback-url>')
+      .replace(LOOPBACK_URL_MASK_RE, '<loopback-url> ')
       .replace(LOOPBACK_ADDR_MASK_RE, '<loopback-addr>');
   }
   if (Array.isArray(value)) {
@@ -162,11 +182,39 @@ function hasUnexpectedSensitiveLeak(obj) {
  */
 function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
   const limit = Math.max(256, Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(maxBytes) || MAX_SUMMARY_BYTES)));
-  const obj = payload && typeof payload === 'object' && !Array.isArray(payload)
+  let obj = payload && typeof payload === 'object' && !Array.isArray(payload)
     ? { ...payload }
     : { value: sanitizeBrief(String(payload), 200) };
 
   const encode = (candidate) => `${JSON.stringify(candidate)}\n`;
+
+  const buildMinimal = (source, redactError = false) => {
+    const statusRaw = typeof source.status === 'string' ? sanitizeBrief(source.status, 32) : 'error';
+    const minimal = {
+      status: truncateUtf8Str(statusRaw, 32) || 'error',
+      ...(typeof source.id === 'string' ? { id: truncateUtf8Str(sanitizeBrief(source.id, 32), 32) } : {}),
+      ...(typeof source.faults === 'number' && Number.isFinite(source.faults) ? { faults: source.faults } : {}),
+      ...(typeof source.vectorsFired === 'number' && Number.isFinite(source.vectorsFired) ? { vectorsFired: source.vectorsFired } : {}),
+      truncated: true,
+    };
+    if (typeof source.error === 'string') {
+      const budgetForError = Math.max(16, Math.min(120, limit - Buffer.byteLength(encode(minimal), 'utf8') - 24));
+      minimal.error = redactError ? '[redacted]' : truncateUtf8Str(sanitizeBrief(source.error, budgetForError), budgetForError);
+    }
+    if (Buffer.byteLength(encode(minimal), 'utf8') > limit) {
+      delete minimal.error;
+    }
+    if (Buffer.byteLength(encode(minimal), 'utf8') > limit) {
+      delete minimal.id;
+    }
+    return minimal;
+  };
+
+  // Run OPSEC sanitization BEFORE byte-cap trimming so redactions cannot expand past limit.
+  if (hasUnexpectedSensitiveLeak(obj)) {
+    obj = sanitizeJsonValue(obj);
+  }
+
   let line = encode(obj);
 
   if (Buffer.byteLength(line, 'utf8') > limit) {
@@ -183,40 +231,24 @@ function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
     }
     for (const trimKey of ['error', 'reason', 'installHint', 'usage', 'rawLogPath']) {
       if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
-      if (typeof obj[trimKey] === 'string' && obj[trimKey].length > 96) {
-        obj[trimKey] = sanitizeBrief(obj[trimKey], 96);
+      if (typeof obj[trimKey] === 'string' && Buffer.byteLength(obj[trimKey], 'utf8') > 96) {
+        obj[trimKey] = truncateUtf8Str(sanitizeBrief(obj[trimKey], 96), 96);
       }
     }
     line = encode(obj);
     if (Buffer.byteLength(line, 'utf8') > limit) {
-      const minimal = {
-        status: typeof obj.status === 'string' ? obj.status : 'error',
-        ...(typeof obj.id === 'string' ? { id: obj.id.slice(0, 32) } : {}),
-        ...(typeof obj.faults === 'number' ? { faults: obj.faults } : {}),
-        ...(typeof obj.vectorsFired === 'number' ? { vectorsFired: obj.vectorsFired } : {}),
-        ...(typeof obj.error === 'string' ? { error: sanitizeBrief(obj.error, 120) } : {}),
-        truncated: true,
-      };
-      line = encode(minimal);
+      obj = buildMinimal(obj, false);
+      line = encode(obj);
     }
   }
 
-  // Final OPSEC defense-in-depth sweep across serialized JSON (preserving canonical loopback plan metadata).
+  // Final defense-in-depth OPSEC & UTF-8 byte-budget verification.
   if (hasUnexpectedSensitiveLeak(obj)) {
-    const cleaned = sanitizeJsonValue(obj);
-    line = encode(cleaned);
-    if (findSensitiveViolation(line, cleaned)) {
-      const fallback = {
-        status: typeof obj.status === 'string' ? obj.status : 'error',
-        ...(typeof obj.id === 'string' ? { id: obj.id.slice(0, 32) } : {}),
-        ...(typeof obj.faults === 'number' ? { faults: obj.faults } : {}),
-        ...(typeof obj.vectorsFired === 'number' ? { vectorsFired: obj.vectorsFired } : {}),
-        error: typeof obj.error === 'string' ? '[redacted]' : undefined,
-        truncated: true,
-      };
-      if (fallback.error === undefined) delete fallback.error;
-      line = encode(fallback);
-    }
+    obj = buildMinimal(obj, true);
+    line = encode(obj);
+  }
+  if (Buffer.byteLength(line, 'utf8') > limit) {
+    line = encode({ status: 'error', truncated: true });
   }
 
   return line;
@@ -308,7 +340,7 @@ function parseOutFlagValue(raw, cwd) {
     if (err instanceof CliValidationError || err instanceof CliUsageError) throw err;
     throw new CliValidationError(err && err.message ? err.message : String(err));
   }
-  return raw;
+  return resolved;
 }
 
 function validateTargetModulePath(rawPath, cwd) {
@@ -723,8 +755,8 @@ async function handleFuzz(opts, ctx) {
   let cargoFuzzTarget;
   if (opts.cargoFuzzTarget !== undefined) {
     const trimmed = opts.cargoFuzzTarget.trim();
-    if (!SAFE_CARGO_TARGET_RE.test(trimmed)) {
-      throw new CliValidationError('Invalid --cargo-fuzz-target: must match [A-Za-z0-9_.-]{1,128}');
+    if (!SAFE_CARGO_TARGET_RE.test(trimmed) || trimmed.includes('..')) {
+      throw new CliValidationError('Invalid --cargo-fuzz-target: must start with [A-Za-z0-9] and match [A-Za-z0-9._-]{1,128} without ".."');
     }
     cargoFuzzTarget = trimmed;
   }
@@ -799,11 +831,16 @@ async function handleRace(opts, ctx) {
       if (typeof fn !== 'function') {
         throw new CliValidationError('Target module for race must export a function or { taskFn, invariantFn? }');
       }
+      const invFn = typeof mod.invariantFn === 'function'
+        ? mod.invariantFn
+        : typeof mod.invariant === 'function'
+          ? mod.invariant
+          : typeof mod.checkInvariant === 'function'
+            ? mod.checkInvariant
+            : undefined;
       targetOpts = {
         taskFn: fn,
-        ...(typeof mod.invariantFn === 'function' ? { invariantFn: mod.invariantFn } : {}),
-        ...(typeof mod.invariant === 'function' ? { invariantFn: mod.invariant } : {}),
-        ...(typeof mod.checkInvariant === 'function' ? { invariantFn: mod.checkInvariant } : {}),
+        ...(invFn ? { invariantFn: invFn } : {}),
       };
     } else {
       throw new CliValidationError('Target module for race must export a function or object');
@@ -906,7 +943,7 @@ async function handleOpenapi(opts, ctx) {
     ? parseStrictIntRange(opts.timeoutMs, '--timeout-ms', 1000, 600000)
     : undefined;
   const seed = opts.seed !== undefined ? parseStrictUint32(opts.seed, '--seed') : DEFAULT_SEED;
-  if (opts.checks !== undefined && !SAFE_CHECKS_RE.test(opts.checks.trim())) {
+  if (opts.checks !== undefined && (opts.checks.trim().length > 256 || !SAFE_CHECKS_RE.test(opts.checks.trim()))) {
     throw new CliValidationError('Invalid --checks specification');
   }
   const outPath = opts.out !== undefined ? parseOutFlagValue(opts.out, ctx.cwd) : undefined;

@@ -42,7 +42,9 @@ const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DE
 const ALLOWED_TOXIC_STREAMS = new Set(['downstream', 'upstream']);
 
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SAFE_CHECKS_RE = /^[A-Za-z0-9_,-]{1,256}$/;
+const SAFE_CHECKS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:,[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
+const LOOPBACK_ORIGIN_MASK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?=$|\/|\?|#)/i;
+const LOOPBACK_HOSTPORT_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/i;
 const CONTROL_OR_WS_RE = /[\u0000-\u0020\u007f]/;
 const DIGITS_ONLY_RE = /^\d{1,5}$/;
 
@@ -367,11 +369,38 @@ function formatSafeLoopbackDisplayUrl(target) {
   if (!target || !target.url) return '';
   try {
     const parsed = new URL(target.url);
-    const base = `${parsed.origin}${parsed.pathname}`;
+    const segments = parsed.pathname.split('/');
+    const safeSegments = segments.map((seg) => {
+      if (!seg) return '';
+      if (findSensitiveViolation(seg) || sanitizeText(seg, 128) !== seg) {
+        return '[redacted]';
+      }
+      return seg;
+    });
+    let safePath = safeSegments.join('/');
+    if (!safePath.startsWith('/')) safePath = `/${safePath}`;
+    if (findSensitiveViolation(safePath)) {
+      safePath = '/[redacted]';
+    }
+    const base = `${parsed.origin}${safePath}`;
     return parsed.search ? `${base}?[redacted]` : base;
   } catch {
     return target.origin || '';
   }
+}
+
+function resolveAdapterRunId(rawId, prefix) {
+  if (rawId === undefined || rawId === null || rawId === '') {
+    return generateRunId(prefix);
+  }
+  if (typeof rawId !== 'string') {
+    throw new Error('Invalid run id: expected string');
+  }
+  const trimmed = rawId.trim();
+  if (!SAFE_IDENTIFIER_RE.test(trimmed) || trimmed.includes('..') || findSensitiveViolation(trimmed)) {
+    throw new Error('Invalid run id: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without ".." or sensitive tokens');
+  }
+  return trimmed;
 }
 
 function runShellFree(command, args, options = {}) {
@@ -516,7 +545,18 @@ function parseMajorVersion(versionText) {
 function resolveRawLogOptions(id, options, cwd) {
   const explicitOutPath = options.outPath || options.out;
   if (typeof explicitOutPath === 'string' && explicitOutPath.trim()) {
-    return { cwd, outPath: explicitOutPath, writeRawLog: options.writeRawLog !== false };
+    if (explicitOutPath.includes('\0')) {
+      throw new Error('Refusing NUL byte in outPath');
+    }
+    const resolvedOutPath = path.isAbsolute(explicitOutPath)
+      ? path.resolve(explicitOutPath)
+      : path.resolve(cwd, explicitOutPath);
+    return {
+      cwd,
+      outPath: resolvedOutPath,
+      outDirResolved: path.dirname(resolvedOutPath),
+      writeRawLog: options.writeRawLog !== false,
+    };
   }
   if (typeof options.outDir === 'string' && options.outDir.trim()) {
     const resolvedDir = validateOutDirectory(options.outDir, cwd);
@@ -533,6 +573,53 @@ function resolveRawLogOptions(id, options, cwd) {
     outDirResolved: defaultDir,
     writeRawLog: options.writeRawLog !== false,
   };
+}
+
+function sanitizeExtraString(str) {
+  if (LOOPBACK_HOSTPORT_RE.test(str)) return str;
+  // Preserve canonical loopback origin while inspecting/redacting any suffix (path/args/tokens).
+  const originMatch = str.match(LOOPBACK_ORIGIN_MASK_RE);
+  if (originMatch) {
+    const origin = originMatch[0];
+    const rest = str.slice(origin.length);
+    if (!rest) return origin;
+    if (!findSensitiveViolation(rest)) return str;
+    return `${origin}/[redacted]`;
+  }
+  // Handle "METHOD http://127.0.0.1:8080/..." style strings (e.g. vegeta stdinTarget).
+  const methodUrlMatch = str.match(/^([A-Z]{3,7}\s+)(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?)([\s\S]*)$/i);
+  if (methodUrlMatch) {
+    const [, prefix, origin, rest] = methodUrlMatch;
+    if (!rest || !findSensitiveViolation(rest)) return str;
+    return `${prefix}${origin}/[redacted]`;
+  }
+  if (findSensitiveViolation(str)) {
+    const cleaned = sanitizeText(str, 240);
+    return findSensitiveViolation(cleaned) ? '[redacted]' : cleaned;
+  }
+  return str;
+}
+
+function sanitizeExtraValue(value, depth = 0) {
+  if (depth > 6 || value === null || value === undefined) return value;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string') return sanitizeExtraString(value);
+  if (Array.isArray(value)) {
+    return value.slice(0, 64).map((item) => sanitizeExtraValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const safeKey = findSensitiveViolation(key) ? '[redacted]' : key;
+      const v = value[key];
+      if (v === undefined) continue;
+      out[safeKey] = sanitizeExtraValue(v, depth + 1);
+    }
+    return out;
+  }
+  return sanitizeExtraString(String(value));
 }
 
 /**
@@ -557,7 +644,7 @@ function finalizeBoundedSummary(rawReport, extraFields, options = {}) {
     for (const [key, value] of Object.entries(extraFields)) {
       if (value === undefined) continue;
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-      summary[key] = value;
+      summary[key] = sanitizeExtraValue(value);
     }
   }
 
@@ -632,7 +719,7 @@ function extractFailureLines(stdout, stderr, maxItems = 8) {
 async function runSchemathesisFuzz(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const id = opts.id || generateRunId('openapi');
+  const id = resolveAdapterRunId(opts.id, 'openapi');
   const seed = normalizeSeed(opts.seed);
 
   const schemaInput = opts.schemaPath !== undefined ? opts.schemaPath : opts.schema;
@@ -645,7 +732,7 @@ async function runSchemathesisFuzz(options = {}) {
   const maxExamples = Math.max(1, Math.min(10000, Math.floor(Number(opts.maxExamples) || 50)));
   const timeoutMs = Math.max(1000, Math.min(600000, Math.floor(Number(opts.timeoutMs) || 60000)));
   const checksRaw = Array.isArray(opts.checks) ? opts.checks.join(',') : String(opts.checks || 'all').trim();
-  if (!SAFE_CHECKS_RE.test(checksRaw)) {
+  if (checksRaw.length > 256 || !SAFE_CHECKS_RE.test(checksRaw)) {
     throw new Error('Invalid schemathesis checks specification');
   }
 
@@ -654,8 +741,13 @@ async function runSchemathesisFuzz(options = {}) {
   const majorVersion = parseMajorVersion(probe.rawVersion);
   const urlFlag = majorVersion === 3 ? '--base-url' : '--url';
 
-  const reportDir = logOpts.outDirResolved || path.dirname(logOpts.outPath || path.join(cwd, '.local', 'edgelord', `${id}.json`));
+  const reportDir = path.resolve(
+    logOpts.outDirResolved || path.dirname(logOpts.outPath || path.join(cwd, '.local', 'edgelord', `${id}.json`))
+  );
   const reportJsonPath = path.join(reportDir, `${id}-schemathesis.json`);
+  if (path.dirname(path.resolve(reportJsonPath)) !== reportDir) {
+    throw new Error('Refusing schemathesis report path escape outside report directory');
+  }
 
   const buildArgs = (urlArg, schemaArg, reportArg) => {
     const argv = [
@@ -742,34 +834,45 @@ async function runSchemathesisFuzz(options = {}) {
     );
   }
 
-  // Ensure report directory exists safely without traversing symlinks.
-  assertNoAncestorSymlinks(reportDir, 'schemathesis reportDir');
-  fs.mkdirSync(reportDir, { recursive: true });
-  assertNotSymlinkIfExists(reportJsonPath, 'schemathesis reportJsonPath');
+  if (logOpts.writeRawLog) {
+    // Ensure report directory exists safely without traversing symlinks BEFORE creating sandboxDir.
+    assertNoAncestorSymlinks(reportDir, 'schemathesis reportDir');
+    fs.mkdirSync(reportDir, { recursive: true });
+    assertNoAncestorSymlinks(reportJsonPath, 'schemathesis reportJsonPath');
+    assertNotSymlinkIfExists(reportJsonPath, 'schemathesis reportJsonPath');
+  }
 
-  const execArgs = buildArgs(target.url, resolvedSchema, reportJsonPath);
   const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edgelord-schemathesis-'));
+  const effectiveReportJsonPath = logOpts.writeRawLog
+    ? reportJsonPath
+    : path.join(sandboxDir, `${id}-schemathesis.json`);
+
+  const execArgs = buildArgs(target.url, resolvedSchema, effectiveReportJsonPath);
   let execRes;
+  let parsedReport = null;
   try {
     execRes = await runShellFree('schemathesis', execArgs, {
       cwd: sandboxDir,
       env: opts.env,
       timeoutMs,
     });
+    if (fs.existsSync(effectiveReportJsonPath)) {
+      try {
+        const rawJson = readRegularFileBounded(
+          effectiveReportJsonPath,
+          MAX_REPORT_BYTES,
+          'schemathesis report',
+          logOpts.writeRawLog ? null : sandboxDir
+        );
+        parsedReport = JSON.parse(rawJson);
+      } catch {
+        parsedReport = null;
+      }
+    }
   } finally {
     try {
       fs.rmSync(sandboxDir, { recursive: true, force: true });
     } catch { /* best-effort sandbox cleanup */ }
-  }
-
-  let parsedReport = null;
-  if (fs.existsSync(reportJsonPath)) {
-    try {
-      const rawJson = readRegularFileBounded(reportJsonPath, MAX_REPORT_BYTES, 'schemathesis report');
-      parsedReport = JSON.parse(rawJson);
-    } catch {
-      parsedReport = null;
-    }
   }
 
   let vectorsFired = 0;
@@ -900,13 +1003,13 @@ function validateToxiproxyProfile(toxicType, attributes) {
         throw new Error(`Unknown attribute "${key}" for toxiproxy profile "${normalizedType}"`);
       }
       const bounds = profile.schema[key];
-      const val = Number(attributes[key]);
-      if (!Number.isInteger(val) || val < bounds.min || val > bounds.max) {
+      const rawAttr = attributes[key];
+      if (typeof rawAttr !== 'number' || !Number.isInteger(rawAttr) || rawAttr < bounds.min || rawAttr > bounds.max) {
         throw new Error(
           `Invalid attribute "${key}" for "${normalizedType}": expected integer in [${bounds.min}, ${bounds.max}]`
         );
       }
-      resolved[key] = val;
+      resolved[key] = rawAttr;
     }
   }
 
@@ -946,7 +1049,7 @@ function validateToxiproxyProfile(toxicType, attributes) {
 async function runToxiproxyFault(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const id = opts.id || generateRunId('toxiproxy');
+  const id = resolveAdapterRunId(opts.id, 'toxiproxy');
   const seed = normalizeSeed(opts.seed);
 
   const adminTarget = assertLoopbackTarget(
@@ -1241,6 +1344,7 @@ function buildK6Script(method, targetUrl, rps, durationSec) {
     "import { check } from 'k6';",
     '',
     'export const options = {',
+    '  maxRedirects: 0,',
     '  scenarios: {',
     '    loopback_spike: {',
     "      executor: 'constant-arrival-rate',",
@@ -1254,7 +1358,7 @@ function buildK6Script(method, targetUrl, rps, durationSec) {
     '};',
     '',
     'export default function () {',
-    `  const res = http.request(${JSON.stringify(method)}, ${JSON.stringify(targetUrl)});`,
+    `  const res = http.request(${JSON.stringify(method)}, ${JSON.stringify(targetUrl)}, null, { redirects: 0 });`,
     '  check(res, { "status < 500": (r) => r.status > 0 && r.status < 500 });',
     '}',
     '',
@@ -1282,6 +1386,14 @@ function summarizeVegetaMetrics(rawJson) {
   if (!rawJson || typeof rawJson !== 'object') return null;
   const lat = rawJson.latencies && typeof rawJson.latencies === 'object' ? rawJson.latencies : {};
   const nsToMs = (ns) => (Number.isFinite(Number(ns)) ? Math.round((Number(ns) / 1e6) * 100) / 100 : 0);
+  const safeStatusCodes = {};
+  if (rawJson.status_codes && typeof rawJson.status_codes === 'object' && !Array.isArray(rawJson.status_codes)) {
+    for (const [codeKey, countVal] of Object.entries(rawJson.status_codes)) {
+      if (/^\d{1,4}$/.test(codeKey)) {
+        safeStatusCodes[codeKey] = Math.max(0, Math.floor(Number(countVal) || 0));
+      }
+    }
+  }
   return {
     requests: Number(rawJson.requests) || 0,
     rpsActual: Number(rawJson.rate) || 0,
@@ -1291,7 +1403,7 @@ function summarizeVegetaMetrics(rawJson) {
     p95Ms: nsToMs(lat['95th']),
     p99Ms: nsToMs(lat['99th']),
     maxMs: nsToMs(lat.max),
-    statusCodes: rawJson.status_codes && typeof rawJson.status_codes === 'object' ? rawJson.status_codes : {},
+    statusCodes: safeStatusCodes,
     errorCount: Array.isArray(rawJson.errors) ? rawJson.errors.length : 0,
   };
 }
@@ -1324,7 +1436,7 @@ function summarizeVegetaMetrics(rawJson) {
 async function runLocalLoadSpike(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const id = opts.id || generateRunId('load');
+  const id = resolveAdapterRunId(opts.id, 'load');
   const seed = normalizeSeed(opts.seed);
 
   const tool = String(opts.tool || 'k6').trim().toLowerCase();
@@ -1359,8 +1471,9 @@ async function runLocalLoadSpike(options = {}) {
     const plan = tool === 'k6'
       ? {
         command: 'k6',
-        args: ['run', '--no-color', '--summary-export', '.local/edgelord/k6-summary.json', '<ephemeral-k6-script.js>'],
+        args: ['run', '--no-color', '--summary-export', '<ephemeral-k6-summary.json>', '<ephemeral-k6-script.js>'],
         shell: false,
+        maxRedirects: 0,
         target: target.origin,
         method,
         rps,
@@ -1369,10 +1482,11 @@ async function runLocalLoadSpike(options = {}) {
       }
       : {
         command: 'vegeta',
-        args: ['attack', '-rate', `${rps}/s`, '-duration', `${durationSec}s`, '-output', '<ephemeral-vegeta.bin>'],
+        args: ['attack', '-rate', `${rps}/s`, '-duration', `${durationSec}s`, '-redirects', '-1', '-output', '<ephemeral-vegeta.bin>'],
         reportArgs: ['report', '-type=json', '<ephemeral-vegeta.bin>'],
         stdinTarget: `${method} ${displayTargetUrl}`,
         shell: false,
+        maxRedirects: 0,
         target: target.origin,
         method,
         rps,
@@ -1476,7 +1590,7 @@ async function runLocalLoadSpike(options = {}) {
       const attackBinPath = path.join(sandboxDir, 'attack.bin');
       execRes = await runShellFree(
         'vegeta',
-        ['attack', '-rate', `${rps}/s`, '-duration', `${durationSec}s`, '-output', attackBinPath],
+        ['attack', '-rate', `${rps}/s`, '-duration', `${durationSec}s`, '-redirects', '-1', '-output', attackBinPath],
         {
           cwd,
           env: opts.env,
@@ -1522,9 +1636,16 @@ async function runLocalLoadSpike(options = {}) {
           }
         }
         if (minimalReproducers.length === 0) {
-          for (const line of extractFailureLines(execRes.stdout, execRes.stderr, 6)) {
+          const combinedStderr = [execRes.stderr, reportRes && reportRes.stderr].filter(Boolean).join('\n');
+          for (const line of extractFailureLines(execRes.stdout, combinedStderr, 6)) {
             minimalReproducers.push({ category: 'load-vegeta', vector: line });
           }
+        }
+        if (minimalReproducers.length === 0) {
+          minimalReproducers.push({
+            category: 'load-vegeta',
+            vector: `vegeta load spike failed (attackExit=${execRes.exitCode}, reportExit=${reportRes ? reportRes.exitCode : 'n/a'})`,
+          });
         }
       }
     }

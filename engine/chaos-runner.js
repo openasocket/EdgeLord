@@ -14,6 +14,7 @@ const { spawnSync } = require('child_process');
 const {
   assertNoAncestorSymlinks,
   assertNotSymlinkIfExists,
+  readRegularBufferBounded,
   readRegularFileBounded,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
@@ -35,17 +36,26 @@ const MAX_SHRINK_STEPS = 4096;
 const MAX_REPRODUCER_PREVIEW_CHARS = 240;
 const MAX_REPRODUCERS_IN_SUMMARY = 16;
 const STALE_DEAD_PID = 999999999;
-const SAFE_TARGET_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const SAFE_TARGET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const DANGEROUS_ENV_EXACT = new Set([
   'NODE_OPTIONS',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
+  'LD_AUDIT',
   'BASH_ENV',
   'ENV',
   'PROMPT_COMMAND',
   'GIT_SSH_COMMAND',
   'GIT_EXEC_PATH',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'RUSTC_WRAPPER',
+  'RUSTC_WORKSPACE_WRAPPER',
 ]);
 
 const CATEGORY_TO_RUNG = Object.freeze({
@@ -62,11 +72,52 @@ const CATEGORY_TO_RUNG = Object.freeze({
   custom: 2,
 });
 
+function getCategoryRung(category) {
+  return typeof category === 'string' && Object.prototype.hasOwnProperty.call(CATEGORY_TO_RUNG, category)
+    ? CATEGORY_TO_RUNG[category]
+    : 2;
+}
+
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 const PROTO_POLLUTION_SENTINELS = ['admin', 'isAdmin', 'role', 'polluted', 'authBypass'];
 
-function detectAndScrubProtoPollution() {
+function snapshotObjectPrototype() {
+  const names = Object.getOwnPropertyNames(Object.prototype);
+  const descriptors = new Map();
+  for (const name of names) {
+    descriptors.set(name, Object.getOwnPropertyDescriptor(Object.prototype, name));
+  }
+  return descriptors;
+}
+
+function detectAndScrubProtoPollution(baseline = null) {
   const pollutedKeys = [];
+  if (baseline instanceof Map) {
+    const currentNames = Object.getOwnPropertyNames(Object.prototype);
+    for (const key of currentNames) {
+      if (!baseline.has(key)) {
+        pollutedKeys.push(key);
+        try {
+          delete Object.prototype[key];
+        } catch { /* ignore non-configurable */ }
+      }
+    }
+    for (const [key, origDesc] of baseline.entries()) {
+      const curDesc = Object.getOwnPropertyDescriptor(Object.prototype, key);
+      const changed =
+        !curDesc ||
+        curDesc.value !== origDesc.value ||
+        curDesc.get !== origDesc.get ||
+        curDesc.set !== origDesc.set;
+      if (changed) {
+        pollutedKeys.push(key);
+        try {
+          Object.defineProperty(Object.prototype, key, origDesc);
+        } catch { /* ignore non-configurable */ }
+      }
+    }
+    return pollutedKeys;
+  }
   for (const key of PROTO_POLLUTION_SENTINELS) {
     if (Object.prototype.hasOwnProperty.call(Object.prototype, key)) {
       pollutedKeys.push(key);
@@ -351,7 +402,7 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
         parsed = null;
       }
       if (parsed !== null && typeof parsed === 'object') {
-        const shrunkJson = shrinkStructuredSync(parsed, (candObj) => {
+        shrinkStructuredSync(parsed, (candObj) => {
           let serialized;
           try {
             serialized = JSON.stringify(candObj);
@@ -365,14 +416,6 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
           }
           return false;
         });
-        if (shrunkJson !== null) {
-          try {
-            const candidateStr = JSON.stringify(shrunkJson);
-            if (typeof candidateStr === 'string' && candidateStr.length < current.length) {
-              current = candidateStr;
-            }
-          } catch { /* keep current */ }
-        }
       }
     }
 
@@ -1159,7 +1202,7 @@ function isFailClosedReaderResult(value, threw, err, options) {
 }
 
 function defaultFailClosedReader(filePath, ctx) {
-  const buf = fs.readFileSync(filePath);
+  const buf = readRegularBufferBounded(filePath, 1024 * 1024, 'crash-sim file', ctx && ctx.sandboxDir);
   if (buf.length === 0) throw new Error('Zero-byte file rejected');
   let text;
   try {
@@ -1177,9 +1220,6 @@ function defaultFailClosedReader(filePath, ctx) {
   const parsed = JSON.parse(lines[0]);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Non-object JSON payload rejected');
-  }
-  if (ctx && ctx.sandboxDir) {
-    assertNoAncestorSymlinks(filePath, 'crash-sim file', ctx.sandboxDir);
   }
   return parsed;
 }
@@ -1588,11 +1628,11 @@ function runCargoFuzzAdapter(options = {}) {
   const timeoutMs = Math.max(1000, Math.min(300000, Math.floor(Number(options.timeoutMs) || 30000)));
   const env = scrubChildEnv(options.env || process.env);
 
-  if (target && !SAFE_TARGET_NAME_RE.test(target)) {
+  if (target && (!SAFE_TARGET_NAME_RE.test(target) || target.includes('..'))) {
     return {
       status: 'FAULT',
       tool: 'cargo-fuzz',
-      reason: 'Invalid cargo-fuzz target name (must match [A-Za-z0-9_.-]+)',
+      reason: 'Invalid cargo-fuzz target name (must start with [A-Za-z0-9] and match [A-Za-z0-9._-]+ without "..")',
     };
   }
 
@@ -1698,7 +1738,7 @@ async function runPayloadFuzz(options = {}) {
         : String(rawCats).split(',').map((c) => c.trim().toLowerCase()).filter(Boolean);
 
     for (const cat of catList) {
-      const vecs = CATEGORIES[cat] || [];
+      const vecs = Object.prototype.hasOwnProperty.call(CATEGORIES, cat) ? CATEGORIES[cat] : [];
       for (const v of vecs) entries.push({ category: cat, vector: v });
     }
   }
@@ -1719,12 +1759,35 @@ async function runPayloadFuzz(options = {}) {
   const orderedEntries = rng.shuffle(entries);
   const orderedVectors = orderedEntries.map((e) => e.vector);
 
+  const safeSerializeVector = (val) => {
+    if (typeof val === 'string') return val;
+    if (val === undefined) return 'undefined';
+    try {
+      const s = JSON.stringify(val);
+      return typeof s === 'string' ? s : String(val);
+    } catch {
+      return String(val);
+    }
+  };
+
   const invokeWithProtoGuard = (vector, ctx) => {
-    const out = targetFn(vector, ctx);
+    const baseline = snapshotObjectPrototype();
+    let out;
+    try {
+      out = targetFn(vector, ctx);
+    } catch (syncErr) {
+      const polluted = detectAndScrubProtoPollution(baseline);
+      if (polluted.length > 0) {
+        const err = new Error(`Prototype pollution detected on Object.prototype (${polluted.join(', ')})`);
+        err.fault = true;
+        throw err;
+      }
+      throw syncErr;
+    }
     if (isThenable(out)) {
       return out.then(
         (resolvedVal) => {
-          const polluted = detectAndScrubProtoPollution();
+          const polluted = detectAndScrubProtoPollution(baseline);
           if (polluted.length > 0) {
             const err = new Error(`Prototype pollution detected on Object.prototype (${polluted.join(', ')})`);
             err.fault = true;
@@ -1733,7 +1796,7 @@ async function runPayloadFuzz(options = {}) {
           return resolvedVal;
         },
         (rejectedErr) => {
-          const polluted = detectAndScrubProtoPollution();
+          const polluted = detectAndScrubProtoPollution(baseline);
           if (polluted.length > 0) {
             const err = new Error(`Prototype pollution detected on Object.prototype (${polluted.join(', ')})`);
             err.fault = true;
@@ -1743,7 +1806,7 @@ async function runPayloadFuzz(options = {}) {
         }
       );
     }
-    const polluted = detectAndScrubProtoPollution();
+    const polluted = detectAndScrubProtoPollution(baseline);
     if (polluted.length > 0) {
       const err = new Error(`Prototype pollution detected on Object.prototype (${polluted.join(', ')})`);
       err.fault = true;
@@ -1759,7 +1822,7 @@ async function runPayloadFuzz(options = {}) {
         return invokeWithProtoGuard(vector, {
           ...ctx,
           category: meta.category,
-          rung: CATEGORY_TO_RUNG[meta.category] || 2,
+          rung: getCategoryRung(meta.category),
           seed,
         });
       },
@@ -1776,18 +1839,28 @@ async function runPayloadFuzz(options = {}) {
     return {
       ...res,
       category: meta.category,
-      rung: CATEGORY_TO_RUNG[meta.category] || 2,
+      rung: getCategoryRung(meta.category),
     };
   });
 
-  // Shrink surviving faults deterministically when enabled.
+  // Shrink surviving faults deterministically when enabled (bounded count to avoid sandbox DoS).
   const minimalReproducers = [];
   const faultResults = enrichedResults.filter((r) => r.outcome === 'fault');
+  const maxShrunkFaults = Math.max(
+    1,
+    Math.min(64, Math.floor(Number(opts.maxShrunkFaults) || MAX_REPRODUCERS_IN_SUMMARY))
+  );
+  let shrunkCount = 0;
   for (const faultItem of faultResults) {
     let reproPayload = faultItem.vector;
     let shrinkStats = null;
 
-    if (shouldShrink && (typeof faultItem.vector === 'string' || Array.isArray(faultItem.vector) || isPlainObject(faultItem.vector))) {
+    if (
+      shouldShrink &&
+      shrunkCount < maxShrunkFaults &&
+      (typeof faultItem.vector === 'string' || Array.isArray(faultItem.vector) || isPlainObject(faultItem.vector))
+    ) {
+      shrunkCount += 1;
       const shrinkPredicate = async (candidate) => {
         const probe = await Promise.resolve(
           runHostileCampaign({
@@ -1816,7 +1889,7 @@ async function runPayloadFuzz(options = {}) {
     minimalReproducers.push({
       category: faultItem.category,
       rung: faultItem.rung,
-      vector: typeof reproPayload === 'string' ? reproPayload : JSON.stringify(reproPayload),
+      vector: safeSerializeVector(reproPayload),
       error: faultItem.error || null,
       ...(shrinkStats ? { shrink: shrinkStats } : {}),
     });
@@ -1861,8 +1934,8 @@ async function runPayloadFuzz(options = {}) {
     blockedByShield: campaign.blockedByShield,
     vectorOrder: orderedEntries.map((e) => ({
       category: e.category,
-      rung: CATEGORY_TO_RUNG[e.category] || 2,
-      preview: typeof e.vector === 'string' ? e.vector.slice(0, 48) : JSON.stringify(e.vector).slice(0, 48),
+      rung: getCategoryRung(e.category),
+      preview: safeSerializeVector(e.vector).slice(0, 48),
     })),
     minimalReproducers,
     results: enrichedResults,
@@ -1981,8 +2054,19 @@ function formatSafeRawLogPath(absPath, cwd) {
   if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !findSensitiveViolation(rel)) {
     return rel;
   }
-  const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_');
-  return `.local/edgelord/${base}`;
+  const base = path.basename(absPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'artifact.json';
+  return findSensitiveViolation(base) ? 'redacted.json' : base;
+}
+
+function sanitizeRunId(rawId, fallbackPrefix = 'el') {
+  const raw = String(rawId || '').trim();
+  if (!raw) return generateRunId(fallbackPrefix);
+  const preCleaned = deepSanitizeString(raw, 64);
+  const charsetCleaned = preCleaned.replace(/[^A-Za-z0-9._-]/g, '_').replace(/\.{2,}/g, '_').slice(0, 64);
+  if (!charsetCleaned || !/^[A-Za-z0-9]/.test(charsetCleaned) || findSensitiveViolation(charsetCleaned)) {
+    return generateRunId(fallbackPrefix);
+  }
+  return charsetCleaned;
 }
 
 /**
@@ -2000,7 +2084,7 @@ function compactSummary(report = {}, options = {}) {
     Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(options.maxBytes) || MAX_SUMMARY_BYTES))
   );
 
-  const id = deepSanitizeString(String(src.id || generateRunId(src.kind || 'el')), 64).replace(/[^A-Za-z0-9._-]/g, '_') || generateRunId('el');
+  const id = sanitizeRunId(src.id, src.kind || 'el');
   const seed = normalizeSeed(src.seed);
   const vectorsFired = Math.max(0, Math.floor(Number(src.vectorsFired) || 0));
   const faults = Math.max(0, Math.floor(Number(src.faults) || 0));
@@ -2084,8 +2168,8 @@ function compactSummary(report = {}, options = {}) {
 
   const measure = () => Buffer.byteLength(JSON.stringify(summary), 'utf8');
 
-  // Progressive trimming loop enforcing hard <= maxBytes UTF-8 cap.
-  if (measure() > maxBytes) {
+  const enforceByteCap = () => {
+    if (measure() <= maxBytes) return;
     summary.truncated = true;
 
     // Pass 1: progressively shrink reproducer field lengths.
@@ -2114,11 +2198,17 @@ function compactSummary(report = {}, options = {}) {
     if (measure() > maxBytes) {
       summary.id = truncateUtf8(summary.id, 32).text;
     }
-  }
+  };
+
+  // Progressive trimming loop enforcing hard <= maxBytes UTF-8 cap.
+  enforceByteCap();
 
   // Final OPSEC sweep across serialized JSON to guarantee zero sensitive leaks.
   const serialized = JSON.stringify(summary);
   if (findSensitiveViolation(serialized, summary)) {
+    if (findSensitiveViolation(summary.id)) {
+      summary.id = generateRunId('el');
+    }
     summary.minimalReproducers = summary.minimalReproducers.map((item) => {
       const s = typeof item === 'string' ? item : JSON.stringify(item);
       return findSensitiveViolation(s) ? '[redacted]' : item;
@@ -2134,6 +2224,8 @@ function compactSummary(report = {}, options = {}) {
     if (summary.cargoFuzz && findSensitiveViolation(JSON.stringify(summary.cargoFuzz))) {
       delete summary.cargoFuzz;
     }
+    // Re-enforce byte budget in case OPSEC redactions expanded serialized byte length.
+    enforceByteCap();
   }
 
   return summary;
