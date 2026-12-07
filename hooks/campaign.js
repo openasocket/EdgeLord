@@ -45,8 +45,15 @@ const FALLBACK_SKIP_DIRS = new Set([
   '.ai-audit', '.maestro', '.claude-plugin', '.codex-plugin', '.grok-plugin',
   '.github', '.opencode', 'assets', 'vendor', '__pycache__', '.venv', 'target',
 ]);
+const FALLBACK_SKIP_FILES = new Set([
+  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb', 'bun.lock',
+  'Cargo.lock', 'Gemfile.lock', 'composer.lock', 'poetry.lock', 'Pipfile.lock', 'go.sum',
+]);
 const SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|php|java|kt|cs|sh)$/i;
-const TEST_FILE_RE = /(?:\.(?:test|spec|min)\.[a-z0-9]+$|^(?:test|tests)\/)/i;
+const TEST_FILE_RE = /(?:\.(?:test|spec|min|bundle)\.[a-z0-9]+$|^(?:test|tests)\/)/i;
+const MAX_FALLBACK_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_FALLBACK_WALK_ENTRIES = 10000;
+const DEFAULT_FALLBACK_DEADLINE_MS = 2000;
 
 const EXTERNAL_INGRESS_DETECTORS = [
   ['http-in', /\b(?:app|router)\.(?:get|post|put|patch|delete|use|all)\s*\(|\bcreateServer\s*\(|\bhttp\.Server\b|\bexpress\s*\(|\bfastify\b|\breq\.(?:body|query|params|headers)\b|\b(?:@app\.route|@router\.(?:get|post|put|delete)|http\.HandleFunc)\b/],
@@ -60,7 +67,7 @@ const EXTERNAL_EGRESS_DETECTORS = [
 
 const INTERNAL_SINK_DETECTORS = [
   ['auth', /\b(?:verifyToken|authorize\w*|authenticate\w*|jwt|bcrypt|argon2|passport|session|cookie|bearer|permission|rbac|acl|checkAuth)\b/i],
-  ['sql', /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b|\b(?:prisma|knex|sequelize|typeorm|drizzle|pg|mysql2?|sqlite3?|better-sqlite3)\b|\.(?:query|execute)\s*\(/i],
+  ['sql', /\b(?:SELECT\s+[^\n;]{1,200}\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b|\b(?:prisma|knex|sequelize|typeorm|drizzle|pg|mysql2?|sqlite3?|better-sqlite3)\b|\.(?:query|execute)\s*\(/i],
   ['fs', /\b(?:node:)?fs\b|\b(?:readFileSync|writeFileSync|appendFileSync|unlinkSync|rmSync|mkdirSync|readdirSync|realpathSync|createReadStream|createWriteStream|openSync|renameSync)\b|\bos\.(?:Open|Create|ReadFile|WriteFile|Remove)\b/],
   ['serde', /\bJSON\.(?:parse|stringify)\b|\b(?:yaml|toml)\.(?:parse|load|safeLoad|dump)\b|\bpickle\.loads?\b|\bxml2js\b|\bprotobuf\b|\bmsgpack\b/],
   ['proc', /\bchild_process\b|\b(?:execSync|execFileSync|spawnSync|spawn|exec|execFile|fork)\s*\(|\bsubprocess\.(?:run|Popen|call)\b|\bos\/exec\b|\bexec\.Command\b/],
@@ -113,29 +120,30 @@ const URL_BASE64_RE = /^[A-Za-z0-9_-]+={0,2}$/;
 // Built dynamically so zero literal local-home path substrings exist in tracked source files.
 const LOCAL_POSIX_ROOTS = ['Users', 'home', 'private', 'var/folders', 'root', 'Volumes'];
 const LOCAL_POSIX_PATH_SRC =
-  `(?:^|[\\s"'(=:,\\[{])\\/+` +
+  `(?:^|[\\s"'(=:,\\[{])(?<!\\/)\\/{1,3}` +
   `(?:${LOCAL_POSIX_ROOTS.map((p) => p.replace('/', '\\/')).join('|')})\\/[^\\s"'<>),\\]}]+` +
-  `|(?:^|[\\s"'(=:,\\[{])~(?:[A-Za-z0-9._-]+)?\\/[^\\s"'<>),\\]}]+`;
-const LOCAL_WIN_PATH_SRC = '(?:\\\\\\\\\\?\\\\|//\\?/)?\\b[A-Za-z]:(?:\\\\+|/)[^\\s"\'<>),\\]}]+';
+  `|(?:^|[\\s"'(=:,\\[{])~(?:[A-Za-z0-9._-]{1,64})?\\/[^\\s"'<>),\\]}]+`;
+const LOCAL_WIN_PATH_SRC = '(?:\\\\\\\\\\?\\\\|//\\?/)?\\b[A-Za-z]:(?:\\\\{1,4}|/)[^\\s"\'<>),\\]}]+';
 
 // Universal censorship pattern: blocks URLs/URIs, IPv4, IPv6, UNC paths, emails, internal hostnames, absolute local paths, and real tokens.
+// Uses negative lookbehinds and bounded quantifiers to guarantee O(N) linear time (zero polynomial ReDoS).
 const SENSITIVE_TEXT = new RegExp(
   '(?:' +
     '(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis(?:s)?):\\/\\/\\S+' +
     '|\\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]{0,15}\\]' +
-    '|(?:[0-9a-fA-F]{1,4}:){1,7}:[0-9a-fA-F:.]{0,24}' +
-    '|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F:.]{1,24}' +
-    '|\\b(?:fe80|2001:0?db8|fc00|fd[0-9a-fA-F]{2}):[0-9a-fA-F:.]+' +
-    '|\\b(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\\b' +
-    '|\\\\\\\\(?:\\\\\\\\)?[A-Za-z0-9_.-]+(?:\\\\+[A-Za-z0-9_.$+-]+)+' +
+    '|(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){1,7}:[0-9a-fA-F:.]{0,24}' +
+    '|(?<!:)::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F:.]{1,24}' +
+    '|\\b(?:fe80|2001:0?db8|fc00|fd[0-9a-fA-F]{2}):[0-9a-fA-F:.]{1,39}' +
+    '|(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\\b' +
+    '|(?<!\\\\)\\\\\\\\(?:\\\\\\\\)?[A-Za-z0-9_.-]{1,64}(?:\\\\{1,2}[A-Za-z0-9_.$+-]{1,128}){1,8}' +
     '|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b' +
-    '|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b' +
-    '|\\b[\\w-]+\\.(?:internal|corp|local|lan|amazonaws\\.com|rds\\.amazonaws\\.com|svc\\.cluster\\.local)\\b' +
+    '|(?<![A-Za-z0-9_.+-])[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})+\\b' +
+    '|(?<![A-Za-z0-9_-])[A-Za-z0-9-]{1,63}\\.(?:internal|corp|local|lan|amazonaws\\.com|rds\\.amazonaws\\.com|svc\\.cluster\\.local)\\b' +
     '|' + LOCAL_POSIX_PATH_SRC +
     '|' + LOCAL_WIN_PATH_SRC +
     '|-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----' +
     '|\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b' +
-    '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_live_[A-Za-z0-9]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\\b' +
+    '|(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_live_[A-Za-z0-9]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\\b' +
   ')',
   'gi'
 );
@@ -361,7 +369,9 @@ function extractBase64DecodedViews(input, sharedSeenTokens = null, sharedSeenDec
       const nestedRe = new RegExp(BASE64_SPAN_RE.source, 'g');
       let nm;
       while ((nm = nestedRe.exec(normalized)) !== null) {
+        if (decodedViews.length >= MAX_BASE64_CANDIDATES || seenTokens.size >= MAX_BASE64_CANDIDATES) break;
         for (const nestedCand of collectBase64Subtokens(nm[0])) {
+          if (decodedViews.length >= MAX_BASE64_CANDIDATES) break;
           const nested = decodeBase64Text(nestedCand);
           if (nested) {
             const nestedNorm = normalizeUnicode(decodeUrlPercent(decodeJsonEscapes(nested)));
@@ -391,21 +401,29 @@ function extractBase64DecodedViews(input, sharedSeenTokens = null, sharedSeenDec
   return decodedViews;
 }
 
-function collectJsonLeaves(value, out = [], depth = 0) {
-  if (depth > 10 || value === null || value === undefined) return out;
+const MAX_JSON_WALK_NODES = 4096;
+
+function collectJsonLeaves(value, out = [], depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 10 || value === null || value === undefined || state.nodes >= MAX_JSON_WALK_NODES) return out;
+  state.nodes += 1;
   if (typeof value === 'string') {
     out.push(value);
     return out;
   }
+  if (typeof value !== 'object') return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) collectJsonLeaves(item, out, depth + 1);
+    for (const item of value) {
+      if (state.nodes >= MAX_JSON_WALK_NODES) break;
+      collectJsonLeaves(item, out, depth + 1, seen, state);
+    }
     return out;
   }
-  if (typeof value === 'object') {
-    for (const key of Object.keys(value)) {
-      out.push(key);
-      collectJsonLeaves(value[key], out, depth + 1);
-    }
+  for (const key of Object.keys(value)) {
+    if (state.nodes >= MAX_JSON_WALK_NODES) break;
+    out.push(key);
+    collectJsonLeaves(value[key], out, depth + 1, seen, state);
   }
   return out;
 }
@@ -744,7 +762,16 @@ function writeEdgelordConfig(root = process.cwd(), patch = {}, env = process.env
   return merged;
 }
 
-function listCandidateSourceFiles(root, maxFiles = 250) {
+function listCandidateSourceFiles(root, maxFiles = 250, options = {}) {
+  const deadlineMs =
+    options && Number.isFinite(Number(options.deadlineMs)) && Number(options.deadlineMs) > 0
+      ? Number(options.deadlineMs)
+      : Date.now() + DEFAULT_FALLBACK_DEADLINE_MS;
+  const maxEntries =
+    options && Number.isInteger(options.maxEntries) && options.maxEntries > 0
+      ? options.maxEntries
+      : MAX_FALLBACK_WALK_ENTRIES;
+
   const shouldKeepRelPath = (rel) => {
     const norm = path.posix.normalize(String(rel || '').replace(/\\/g, '/').trim());
     if (!norm || norm === '.' || norm.startsWith('/') || norm.startsWith('..')) return false;
@@ -753,6 +780,7 @@ function listCandidateSourceFiles(root, maxFiles = 250) {
       if (FALLBACK_SKIP_DIRS.has(parts[i]) || parts[i].startsWith('.')) return false;
     }
     const base = parts[parts.length - 1];
+    if (FALLBACK_SKIP_FILES.has(base)) return false;
     if (!SOURCE_EXT_RE.test(base) || TEST_FILE_RE.test(norm)) return false;
     return true;
   };
@@ -775,8 +803,21 @@ function listCandidateSourceFiles(root, maxFiles = 250) {
   } catch { /* fall back to bounded directory walk */ }
 
   const collected = [];
+  const visitedDirs = new Set();
+  let scannedEntries = 0;
+
+  try {
+    const rootSt = fs.lstatSync(root);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return collected;
+    if (typeof rootSt.dev === 'number' && typeof rootSt.ino === 'number') {
+      visitedDirs.add(`${rootSt.dev}:${rootSt.ino}`);
+    }
+  } catch {
+    return collected;
+  }
+
   const walk = (dirRel, depth) => {
-    if (depth > 5 || collected.length >= maxFiles) return;
+    if (depth > 5 || collected.length >= maxFiles || scannedEntries >= maxEntries || Date.now() > deadlineMs) return;
     const absDir = dirRel ? path.join(root, dirRel) : root;
     let entries;
     try {
@@ -786,11 +827,23 @@ function listCandidateSourceFiles(root, maxFiles = 250) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (collected.length >= maxFiles) break;
+      if (collected.length >= maxFiles || scannedEntries >= maxEntries || Date.now() > deadlineMs) break;
+      scannedEntries += 1;
       if (ent.isSymbolicLink()) continue;
       const rel = dirRel ? `${dirRel}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
         if (FALLBACK_SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
+        try {
+          const st = fs.lstatSync(path.join(root, rel));
+          if (st.isSymbolicLink() || !st.isDirectory()) continue;
+          if (typeof st.dev === 'number' && typeof st.ino === 'number') {
+            const key = `${st.dev}:${st.ino}`;
+            if (visitedDirs.has(key)) continue;
+            visitedDirs.add(key);
+          }
+        } catch {
+          continue;
+        }
         walk(rel, depth + 1);
       } else if (ent.isFile() && shouldKeepRelPath(rel)) {
         collected.push(rel);
@@ -802,23 +855,41 @@ function listCandidateSourceFiles(root, maxFiles = 250) {
 }
 
 // Standalone zero-dependency regex scanner over tracked source files when .neckbeard.json is absent or has empty boundaries.
-function scanFallbackBridgeTargets(root = process.cwd()) {
+function scanFallbackBridgeTargets(root = process.cwd(), options = {}) {
   const result = {
     bridges: [],
     ingress: [],
     internalSinks: [],
   };
   if (!root || !fs.existsSync(root)) return result;
-  const files = listCandidateSourceFiles(root);
+  const maxDurationMs =
+    options && Number.isFinite(Number(options.maxDurationMs)) && Number(options.maxDurationMs) > 0
+      ? Number(options.maxDurationMs)
+      : DEFAULT_FALLBACK_DEADLINE_MS;
+  const maxTotalBytes =
+    options && Number.isFinite(Number(options.maxTotalBytes)) && Number(options.maxTotalBytes) > 0
+      ? Number(options.maxTotalBytes)
+      : MAX_FALLBACK_TOTAL_BYTES;
+  const deadlineMs = Date.now() + maxDurationMs;
+  const files = listCandidateSourceFiles(root, 250, { deadlineMs });
+  let totalBytesRead = 0;
   for (const rel of files) {
+    if (Date.now() > deadlineMs || totalBytesRead >= maxTotalBytes) break;
     const abs = path.join(root, rel);
     let content = '';
     try {
-      content = readFileHeadNoFollow(abs, MAX_FALLBACK_SCAN_BYTES);
+      const remaining = Math.min(MAX_FALLBACK_SCAN_BYTES, maxTotalBytes - totalBytesRead);
+      if (remaining <= 0) break;
+      content = readFileHeadNoFollow(abs, remaining);
     } catch {
       continue;
     }
     if (!content) continue;
+    totalBytesRead += Buffer.byteLength(content, 'utf8');
+    // Skip binary or minified single-line files
+    if (content.includes('\0')) continue;
+    const firstNl = content.indexOf('\n');
+    if ((firstNl === -1 && content.length > 4096) || firstNl > 8192) continue;
 
     const ingressSinks = [];
     for (const [sink, re] of EXTERNAL_INGRESS_DETECTORS) {
@@ -1061,6 +1132,32 @@ const UNSAFE_REPRODUCER_CHARS = /[;&|$`<>\\\r\n\0()'"]/;
 const DISALLOWED_NODE_FLAGS = /^(?:-(?:e|p|c|r)|--(?:eval|print|require|import|loader|experimental-loader|inspect|inspect-brk))(?:=|$)/;
 const SAFE_REPRO_ARG = /^[\w./*-]+$/;
 
+// O(N*M) deterministic two-pointer glob matcher for '*' wildcards (eliminates O(2^K) regex ReDoS).
+function matchGlobLinear(pattern, text) {
+  let pi = 0;
+  let ti = 0;
+  let starPi = -1;
+  let starTi = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starPi = pi;
+      starTi = ti;
+      pi += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starTi += 1;
+      ti = starTi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') pi += 1;
+  return pi === pattern.length;
+}
+
 function parseSafeReproducerCommand(reproducer, root) {
   const raw = String(reproducer || '').trim();
   if (!raw || UNSAFE_REPRODUCER_CHARS.test(raw) || raw.includes('..')) {
@@ -1081,13 +1178,11 @@ function parseSafeReproducerCommand(reproducer, root) {
     if (!arg.includes('*')) return [arg];
     const dirPart = path.posix.dirname(arg);
     const basePattern = path.posix.basename(arg);
-    const regexStr = '^' + basePattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$';
-    const re = new RegExp(regexStr);
     const absDir = path.join(root, dirPart === '.' ? '' : dirPart);
     try {
       const matched = fs
         .readdirSync(absDir)
-        .filter((f) => re.test(f))
+        .filter((f) => matchGlobLinear(basePattern, f))
         .sort()
         .map((f) => (dirPart === '.' ? f : `${dirPart}/${f}`));
       return matched.length > 0 ? matched : [arg];

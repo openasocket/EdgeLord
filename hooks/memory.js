@@ -174,21 +174,30 @@ function assertContainedPath(parentDir, targetPath, label = 'path', allowEqual =
   return resolvedTarget;
 }
 
-function collectStrings(value, out = [], depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return out;
+const MAX_MEMORY_WALK_NODES = 4096;
+const MAX_LEARNED_SKILL_SCAN = 128;
+
+function collectStrings(value, out = [], depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || value === null || value === undefined || state.nodes >= MAX_MEMORY_WALK_NODES) return out;
+  state.nodes += 1;
   if (typeof value === 'string') {
     out.push(value);
     return out;
   }
+  if (typeof value !== 'object') return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, depth + 1);
+    for (const item of value) {
+      if (state.nodes >= MAX_MEMORY_WALK_NODES) break;
+      collectStrings(item, out, depth + 1, seen, state);
+    }
     return out;
   }
-  if (typeof value === 'object') {
-    for (const key of Object.keys(value)) {
-      out.push(key);
-      collectStrings(value[key], out, depth + 1);
-    }
+  for (const key of Object.keys(value)) {
+    if (state.nodes >= MAX_MEMORY_WALK_NODES) break;
+    out.push(key);
+    collectStrings(value[key], out, depth + 1, seen, state);
   }
   return out;
 }
@@ -437,7 +446,7 @@ function readLearnedSkills(paths) {
     return [];
   }
   const out = [];
-  for (const fileName of entries) {
+  for (const fileName of entries.slice(0, MAX_LEARNED_SKILL_SCAN)) {
     const slug = fileName.slice(0, -3);
     if (!SAFE_SLUG_RE.test(slug)) continue;
     const fullPath = assertContainedPath(paths.learnedSkillsDir, path.join(paths.learnedSkillsDir, fileName), 'learnedSkill');
@@ -449,7 +458,7 @@ function readLearnedSkills(paths) {
       continue;
     }
     const normalized = raw.replace(/\r\n/g, '\n');
-    const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+    const fmMatch = normalized.match(/^---\n([\s\S]{0,16384}?)\n---\n?([\s\S]*)$/);
     const meta = {};
     let body = normalized.trim();
     if (fmMatch) {

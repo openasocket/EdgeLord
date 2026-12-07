@@ -12,7 +12,7 @@ const { assertNoAncestorSymlinks } = require('../lib/fs-safe');
 const { readInput, stateDir, defaultLevel } = require('./lib');
 
 const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
-const CODE_FILE_RE = /(?:^|["'\\/\s])[^\s"'`]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|rb|php|sh|sql|html?)(?:["'\s,}]|$)/i;
+const CODE_FILE_RE = /(?<=^|["'\\/\s])[^\s"'`\\/]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|rb|php|sh|sql|html?)(?=["'\s,}]|$)/i;
 const WRITE_TOOL_RE = /"name"\s*:\s*"(?:Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)"/i;
 const EDGELORD_VERIFIED_RE = /(?:edgelord-redteam|edgelord-fuzz|edgelord-chaos|\[EDGELORD-REPORT\b|innerHTML\s+sink|source\s+comment\s+DLP)/i;
 

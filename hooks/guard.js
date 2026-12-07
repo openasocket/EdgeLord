@@ -36,7 +36,7 @@ const SECRETS = [
   ['Stripe live key', /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/],
   ['Google API key', /\bAIza[0-9A-Za-z_-]{35}\b/],
   ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/],
-  ['OpenAI API key', /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)/],
+  ['OpenAI API key', /(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{0,64}T3BlbkFJ[A-Za-z0-9_-]{1,64})/],
   ['npm token', /\bnpm_[A-Za-z0-9]{20,}\b/],
 ];
 
@@ -54,19 +54,90 @@ const UNSAFE_CODE = [
   ['TLS verification turned off', /\bverify\s*=\s*False\b|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0|CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)/],
 ];
 
-const UNSAFE_SHELL = [
-  ['piping a download straight into a shell', /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/],
-  ['TLS verification turned off', /\bcurl\b[^\n;&|]*\s(?:-k|--insecure)\b|NODE_TLS_REJECT_UNAUTHORIZED=0|GIT_SSL_NO_VERIFY=(?:1|true)|\bgit\s+config\b[^\n]*http\.sslVerify\s+false/],
-  ['world-writable permissions', /\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx|o\+w)\b/],
-  ['skipping git hooks', /\bgit\s+(?:commit|push)\b[^\n;&|]*\s--no-verify\b/],
-];
+const UNSAFE_SHELL_CHMOD_RE = /\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx|o\+w)\b/;
+const UNSAFE_SHELL_TLS_ENV_RE = /NODE_TLS_REJECT_UNAUTHORIZED=0|GIT_SSL_NO_VERIFY=(?:1|true)/;
+const PIPE_TO_SHELL_RHS_RE = /^\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/;
+const CURL_INSECURE_FLAG_RE = /(?:^|\s)(?:-k|--insecure)\b/;
+const GIT_SSL_VERIFY_FALSE_RE = /http\.sslVerify\s+false\b/;
+
+// O(N) linear scanner replacing quadratic UNSAFE_SHELL regexes.
+function findUnsafeShell(text) {
+  const src = String(text || '');
+  if (!src) return null;
+  const lines = src.split('\n');
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li];
+    const lineNo = li + 1;
+
+    // 1. Piping a download straight into a shell: curl|wget ... | [sudo] [ba|z|da|k]sh
+    if (line.includes('|') && (line.includes('curl') || line.includes('wget'))) {
+      let start = 0;
+      while (start < line.length) {
+        let end = line.length;
+        for (let k = start; k < line.length; k += 1) {
+          const ch = line[k];
+          if (ch === ';' || ch === '&') { end = k; break; }
+          if (ch === '|' && line[k + 1] === '|') { end = k; break; }
+        }
+        const chunk = line.slice(start, end);
+        const pipeIdx = chunk.indexOf('|');
+        if (pipeIdx !== -1) {
+          const lhs = chunk.slice(0, pipeIdx);
+          const rhs = chunk.slice(pipeIdx + 1);
+          if (/\b(?:curl|wget)\b/.test(lhs) && PIPE_TO_SHELL_RHS_RE.test(rhs)) {
+            return { kind: 'piping a download straight into a shell', line: lineNo };
+          }
+        }
+        start = end + (line[end] === '|' && line[end + 1] === '|' ? 2 : 1);
+      }
+    }
+
+    // 2. TLS verification turned off
+    if (UNSAFE_SHELL_TLS_ENV_RE.test(line)) {
+      return { kind: 'TLS verification turned off', line: lineNo };
+    }
+    if (line.includes('curl') && (line.includes('-k') || line.includes('--insecure'))) {
+      for (const seg of splitShellSegments(line)) {
+        const cm = /\bcurl\b/.exec(seg);
+        if (cm && CURL_INSECURE_FLAG_RE.test(seg.slice(cm.index + cm[0].length))) {
+          return { kind: 'TLS verification turned off', line: lineNo };
+        }
+      }
+    }
+    if (line.includes('git') && line.includes('http.sslVerify')) {
+      const gm = /\bgit\s+config\b/.exec(line);
+      if (gm && GIT_SSL_VERIFY_FALSE_RE.test(line.slice(gm.index + gm[0].length))) {
+        return { kind: 'TLS verification turned off', line: lineNo };
+      }
+    }
+
+    // 3. World-writable permissions
+    if (line.includes('chmod') && UNSAFE_SHELL_CHMOD_RE.test(line)) {
+      return { kind: 'world-writable permissions', line: lineNo };
+    }
+
+    // 4. Skipping git hooks
+    if (line.includes('git') && line.includes('--no-verify')) {
+      for (const seg of splitShellSegments(line)) {
+        const gm = /\bgit\s+(?:commit|push)\b/.exec(seg);
+        if (gm && /\s--no-verify\b/.test(seg.slice(gm.index + gm[0].length))) {
+          return { kind: 'skipping git hooks', line: lineNo };
+        }
+      }
+    }
+  }
+  return null;
+}
 
 // Detects happy-path mock cheats in test files that bypass real guards, sanitizers, or auth checks (Gate 2: No-Happy-Path-Mocks).
+// Uses bounded O(N) token scans instead of unbounded [^)]* / [^,]+ regexes to eliminate polynomial ReDoS.
 const BOUNDARY_METHODS = '(?:check|sanitize\\w*|checkEdgelordJson|checkNeckbeardJson|checkCrewStoreJson|findVibesTamper|findCrewStoreTamper|findHappyPathMockCheat|authorize\\w*|verifyToken|realpathSync)';
-const HAPPY_PATH_MOCK_CHEAT = new RegExp(
-  `(?:\\b(?:jest|vi|sinon)\\.(?:spyOn|fn|stub)\\s*\\([^)]*['"\`]${BOUNDARY_METHODS}['"\`]\\s*\\)[\\s\\S]{0,120}?\\.(?:mockReturnValue|mockReturnValueOnce|mockResolvedValue|mockResolvedValueOnce|mockImplementation|mockImplementationOnce|returns|callsFake)\\s*\\(|` +
-  `\\bObject\\.defineProperty\\s*\\([^,]+,\\s*['"\`]${BOUNDARY_METHODS}['"\`]|` +
-  `\\b[\\w$]+\\.${BOUNDARY_METHODS}\\s*=\\s*(?:(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>|(?:async\\s+)?function\\b|(?:jest|vi|sinon)\\.(?:fn|stub)\\b))`
+const BOUNDARY_QUOTED_RE = new RegExp(`['"\`]${BOUNDARY_METHODS}['"\`]`);
+const MOCK_SPY_CALL_RE = /\b(?:jest|vi|sinon)\.(?:spyOn|fn|stub)\s*\(/g;
+const MOCK_CHAIN_RE = /\.(?:mockReturnValue|mockReturnValueOnce|mockResolvedValue|mockResolvedValueOnce|mockImplementation|mockImplementationOnce|returns|callsFake)\s*\(/;
+const OBJ_DEFINE_PROP_RE = /\bObject\.defineProperty\s*\(/g;
+const DIRECT_MOCK_ASSIGN_RE = new RegExp(
+  `(?<![\\w$])[\\w$]{1,64}\\.${BOUNDARY_METHODS}\\s*=\\s*(?:(?:async\\s*)?(?:\\([^()\\n]{0,128}\\)|[A-Za-z_$][\\w$]{0,63})\\s*=>|(?:async\\s+)?function\\b|(?:jest|vi|sinon)\\.(?:fn|stub)\\b)`
 );
 
 const FILE_TOOLS = new Set([
@@ -104,16 +175,181 @@ const PROTECTED_SIBLING_STORES = Object.freeze([
 
 // Block ALL writes/mutations anywhere under .ai-audit/** (both known manifests and arbitrary/unlisted files).
 const VIBES_ANY_PATH = /(?:^|\/)\.ai-audit(?:\/|$)/i;
-const VIBES_ANY_SHELL = new RegExp(
-  '(?:(?:>>?|>\\||<>)\\s*[\'"]?(?:[^\\s;&|\'"]*\\/)?\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
-  '|\\b(?:rm|rmdir|unlink|mv|cp|truncate|dd|shred|tee|touch|chmod|chown|chattr|sponge|mkdir|ln|install|jq)\\b[^\\n;&|]*(?:^|\\/|[\'"\\s=])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
-  '|\\b(?:sed|perl|ruby)\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|[\'"\\s=])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$)' +
-  '|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|[\'"\\s=(])\\.ai-audit(?:\\/[^\\s;&|\'"\\x60)]*)?(?=[\\s;&|\'"\\x60)]|$))',
-  'i'
-);
+const SHELL_MUTATOR_RE = /\b(?:rm|rmdir|unlink|mv|cp|truncate|dd|shred|tee|touch|chmod|chown|chattr|sponge|mkdir|ln|install|jq)\b/i;
+const SHELL_STORE_MUTATOR_RE = /\b(?:tee|cp|mv|jq|sponge)\b/;
+const SHELL_INPLACE_EDITOR_RE = /\b(?:sed|perl|ruby)\b/i;
+const SHELL_SCRIPT_EVAL_RE = /\b(?:node|python3?)\b/i;
+const SHELL_REDIR_OP_RE = /(?:>>?|>\||<>)\s*['"]?/g;
 
-const EDGELORD_STORE_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv|jq|sponge)\b[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.edgelord\.json(?=[\s;&|'"`)]|$)|\b(?:node|python3?)\b[^\n;&|]*\s(?:-e|--eval|-c)\b[^\n]*(?:^|\/|['"\s=(])\.edgelord\.json(?=[\s;&|'"`)]|$))/;
-const RAINMAKER_INBOX_SHELL = /(?:(?:>>?|>\|)\s*['"]?(?:[^\s;&|'"]*\/)?\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:tee|cp|mv|jq|sponge)\b[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\bsed\b[^\n;&|]*\s-i[^\n;&|]*(?:^|\/|['"\s=])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$)|\b(?:node|python3?)\b[^\n;&|]*\s(?:-e|--eval|-c)\b[^\n]*(?:^|\/|['"\s=(])\.rainmaker-inbox\.jsonl(?=[\s;&|'"`)]|$))/;
+function isTargetPrefixBoundary(ch, allowParen = false) {
+  if (!ch) return true;
+  if (ch === '/' || ch === "'" || ch === '"' || ch === '=' || /\s/.test(ch)) return true;
+  if (allowParen && ch === '(') return true;
+  return false;
+}
+
+function isTargetSuffixBoundary(ch, allowSubpath = false) {
+  if (!ch) return true;
+  if (allowSubpath && ch === '/') return true;
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ';' || ch === '&' || ch === '|' || ch === "'" || ch === '"' || ch === '`' || ch === ')';
+}
+
+function findTargetTokenInRange(haystack, lowerHaystack, targets, fromIdx, opts = {}) {
+  const caseInsensitive = Boolean(opts.caseInsensitive);
+  const allowSubpath = Boolean(opts.allowSubpath);
+  const allowParen = Boolean(opts.allowParen);
+  const searchStr = caseInsensitive ? lowerHaystack : haystack;
+  let best = null;
+
+  for (const target of targets) {
+    const needle = caseInsensitive ? target.toLowerCase() : target;
+    let pos = searchStr.indexOf(needle, fromIdx);
+    while (pos !== -1) {
+      const prev = pos > 0 ? haystack[pos - 1] : '';
+      const afterPos = pos + needle.length;
+      const next = afterPos < haystack.length ? haystack[afterPos] : '';
+      if (isTargetPrefixBoundary(prev, allowParen) && isTargetSuffixBoundary(next, allowSubpath)) {
+        if (!best || pos < best.index) {
+          best = { index: pos, target };
+        }
+        break;
+      }
+      pos = searchStr.indexOf(needle, pos + 1);
+    }
+  }
+  return best;
+}
+
+function findRedirectToTarget(segment, lowerSeg, targets, opts = {}) {
+  const caseInsensitive = Boolean(opts.caseInsensitive);
+  const allowSubpath = Boolean(opts.allowSubpath);
+  const searchStr = caseInsensitive ? lowerSeg : segment;
+  SHELL_REDIR_OP_RE.lastIndex = 0;
+  let m;
+  while ((m = SHELL_REDIR_OP_RE.exec(segment)) !== null) {
+    const start = m.index + m[0].length;
+    // Read single token after redirect operator (up to delimiter)
+    let end = start;
+    while (end < segment.length && !/[\s;&|'"`)]/.test(segment[end])) {
+      end += 1;
+    }
+    const token = segment.slice(start, end);
+    const tokenSearch = searchStr.slice(start, end);
+    for (const target of targets) {
+      const needle = caseInsensitive ? target.toLowerCase() : target;
+      const idx = tokenSearch.indexOf(needle);
+      if (idx === -1) continue;
+      const prev = idx > 0 ? token[idx - 1] : '';
+      const after = idx + needle.length < token.length ? token[idx + needle.length] : '';
+      if ((idx === 0 || prev === '/') && (!after || (allowSubpath && after === '/'))) {
+        SHELL_REDIR_OP_RE.lastIndex = 0;
+        return { index: m.index, target };
+      }
+    }
+  }
+  SHELL_REDIR_OP_RE.lastIndex = 0;
+  return null;
+}
+
+/**
+ * Strictly O(N) linear shell-mutation detector replacing cubic/quadratic VIBES_ANY_SHELL,
+ * EDGELORD_STORE_SHELL, RAINMAKER_INBOX_SHELL, and sibling store shellRe regexes.
+ */
+function findShellTargetMutation(normCmd, targets, opts = {}) {
+  const text = String(normCmd || '');
+  if (!text || !Array.isArray(targets) || targets.length === 0) return null;
+  const caseInsensitive = Boolean(opts.caseInsensitive);
+  const allowSubpath = Boolean(opts.allowSubpath);
+  const mutatorRe = opts.mutatorRe || SHELL_MUTATOR_RE;
+  const sedFlagRe = opts.sedOnly ? /\s-i/ : /\s-[^\s]*i/i;
+  const editorRe = opts.sedOnly ? /\bsed\b/ : SHELL_INPLACE_EDITOR_RE;
+
+  const lowerAll = caseInsensitive ? text.toLowerCase() : text;
+  let anyPresent = false;
+  for (const t of targets) {
+    if (lowerAll.includes(caseInsensitive ? t.toLowerCase() : t)) {
+      anyPresent = true;
+      break;
+    }
+  }
+  if (!anyPresent) return null;
+
+  const lines = text.split('\n');
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li];
+    const lowerLine = caseInsensitive ? line.toLowerCase() : line;
+    let lineHasTarget = false;
+    for (const t of targets) {
+      if (lowerLine.includes(caseInsensitive ? t.toLowerCase() : t)) {
+        lineHasTarget = true;
+        break;
+      }
+    }
+    if (!lineHasTarget) continue;
+
+    const lineNo = li + 1;
+    // Check per-segment (split on unquoted ;, &&, ||, |)
+    for (const seg of splitShellSegments(line)) {
+      const lowerSeg = caseInsensitive ? seg.toLowerCase() : seg;
+      let segHasTarget = false;
+      for (const t of targets) {
+        if (lowerSeg.includes(caseInsensitive ? t.toLowerCase() : t)) {
+          segHasTarget = true;
+          break;
+        }
+      }
+      if (!segHasTarget) continue;
+
+      const redirHit = findRedirectToTarget(seg, lowerSeg, targets, { caseInsensitive, allowSubpath });
+      if (redirHit) return { target: redirHit.target, line: lineNo };
+
+      const mutMatch = mutatorRe.exec(seg);
+      if (mutMatch) {
+        const tHit = findTargetTokenInRange(seg, lowerSeg, targets, mutMatch.index + mutMatch[0].length, {
+          caseInsensitive,
+          allowSubpath,
+        });
+        if (tHit) return { target: tHit.target, line: lineNo };
+      }
+
+      const edMatch = editorRe.exec(seg);
+      if (edMatch) {
+        const afterEd = edMatch.index + edMatch[0].length;
+        const flagMatch = sedFlagRe.exec(seg.slice(afterEd));
+        if (flagMatch) {
+          const afterFlag = afterEd + flagMatch.index + flagMatch[0].length;
+          const tHit = findTargetTokenInRange(seg, lowerSeg, targets, afterFlag, {
+            caseInsensitive,
+            allowSubpath,
+          });
+          if (tHit) return { target: tHit.target, line: lineNo };
+        }
+      }
+    }
+
+    // Check script evaluators (node/python -e/--eval/-c) across the whole line (may contain ; or | inside script)
+    const evalMatch = SHELL_SCRIPT_EVAL_RE.exec(line);
+    if (evalMatch) {
+      const afterEval = evalMatch.index + evalMatch[0].length;
+      const flagMatch = /\s(?:-e|--eval|-c)\b/i.exec(line.slice(afterEval));
+      if (flagMatch) {
+        const afterFlag = afterEval + flagMatch.index + flagMatch[0].length;
+        const tHit = findTargetTokenInRange(line, lowerLine, targets, afterFlag, {
+          caseInsensitive,
+          allowSubpath,
+          allowParen: true,
+        });
+        if (tHit) return { target: tHit.target, line: lineNo };
+      }
+    }
+  }
+  return null;
+}
+
+// Single-pass O(N) token normalizer (replaces O(N^2) unanchored /[^\s;&|"'`]*TARGET/g replacements).
+function normalizeMatchingTokens(cmd, predicate) {
+  return String(cmd || '').replace(/[^\s;&|"'`]+/g, (tok) => (predicate(tok) ? normalizePosix(tok) : tok));
+}
 
 function escapeRegex(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -259,23 +495,56 @@ function tokenizeShell(segment) {
   return tokens;
 }
 
+const SCRIPT_WRITE_METHOD_RE =
+  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rmSync|rmdirSync|renameSync|truncateSync|copyFileSync|symlinkSync|symlink|createWriteStream|os\.remove|os\.unlink|os\.symlink|shutil\.rmtree)\b/i;
+
+function hasScriptWriteCall(seg) {
+  if (SCRIPT_WRITE_METHOD_RE.test(seg)) return true;
+  // O(N) indexOf scan for Path(...).write_ and open(..., 'w'|'a'|'x'|'+')
+  let idx = seg.indexOf('Path(');
+  while (idx !== -1) {
+    const close = seg.indexOf(')', idx + 5);
+    if (close === -1) break;
+    if (close > idx + 5 && seg.slice(close + 1, close + 8).toLowerCase() === '.write_') {
+      return true;
+    }
+    idx = seg.indexOf('Path(', idx + 5);
+  }
+  const lower = seg.toLowerCase();
+  idx = lower.indexOf('open(');
+  while (idx !== -1) {
+    const close = seg.indexOf(')', idx + 5);
+    const sliceEnd = close === -1 ? Math.min(seg.length, idx + 256) : Math.min(close, idx + 256);
+    const argsChunk = seg.slice(idx + 5, sliceEnd);
+    if (/['"][wax+]/i.test(argsChunk)) return true;
+    idx = lower.indexOf('open(', idx + 5);
+  }
+  return false;
+}
+
 function extractShellMutatedPaths(command) {
   const targets = [];
   const raw = String(command || '');
   if (!raw.trim()) return targets;
 
-  const redirRe = /(?:^|[^<])(?:\d+|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+  const redirRe = /(?<![\d&<])(?:\d{1,3}|&)?(?:>>?|>\||<>)\s*("[^"\n]*"|'[^'\n]*'|[^\s;&|]+)/g;
   let m;
+  let curLine = 1;
+  let lastScanPos = 0;
   while ((m = redirRe.exec(raw)) !== null) {
+    for (let k = lastScanPos; k < m.index; k += 1) {
+      if (raw[k] === '\n') curLine += 1;
+    }
+    lastScanPos = m.index;
     const t = m[1];
     if (t && !t.startsWith('&')) {
-      targets.push({ op: 'redirect', raw: t, norm: normalizePosix(t), line: lineOf(raw, m.index) });
+      targets.push({ op: 'redirect', raw: t, norm: normalizePosix(t), line: curLine });
     }
   }
 
   let simCwd = '';
   for (const seg of splitShellSegments(raw)) {
-    const segRedirRe = /(?:^|[^<])(?:\d+|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+    const segRedirRe = /(?<![\d&<])(?:\d{1,3}|&)?(?:>>?|>\||<>)\s*("[^"\n]*"|'[^'\n]*'|[^\s;&|]+)/g;
     let rm;
     while ((rm = segRedirRe.exec(seg)) !== null) {
       const t = rm[1];
@@ -366,8 +635,11 @@ function extractShellMutatedPaths(command) {
         for (const a of args.slice(1)) if (!a.startsWith('-')) pushTarget(`git ${sub}`, a);
       }
     } else if (['node', 'python', 'python3', 'ruby'].includes(cmd)) {
-      if (/\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rmSync|rmdirSync|renameSync|truncateSync|copyFileSync|symlinkSync|symlink|createWriteStream|os\.remove|os\.unlink|os\.symlink|shutil\.rmtree|Path\([^)]+\)\.write_|open\([^)]*['"][wax+])/i.test(seg)) {
-        const quoted = seg.match(/["']([^"'\n]+)["']/g) || [];
+      if (hasScriptWriteCall(seg)) {
+        const quoted = [
+          ...(seg.match(/"([^"\n]+)"/g) || []),
+          ...(seg.match(/'([^'\n]+)'/g) || []),
+        ];
         for (const q of quoted) {
           const inner = q.slice(1, -1);
           if (inner.includes('.ai-audit') || inner.includes('.crew.json') || inner.includes('memory/') || inner.includes('enclaves/') || inner.endsWith('.json') || inner.endsWith('.jsonl')) {
@@ -421,15 +693,9 @@ function getProtectedSiblingStores(env = process.env) {
 function buildSiblingStoreRegexes(stores) {
   const pattern = stores.map(escapeRegex).join('|');
   return {
+    stores,
     basenameRe: new RegExp(`(?:${pattern})`),
-    normRe: new RegExp(`[^\\s;&|"'\\x60]*(?:${pattern})`, 'g'),
     pathRe: new RegExp(`(?:^|\\/)(?:${pattern})$`),
-    shellRe: new RegExp(
-      `(?:(?:>>?|>\\||<>)\\s*['"]?(?:[^\\s;&|'"]*\\/)?(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
-      `|\\b(?:tee|rm|rmdir|unlink|truncate|dd|shred|jq|cp|mv|touch|sponge|chmod|chown|ln|install)\\b[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
-      `|\\b(?:sed|perl|ruby)\\b[^\\n;&|]*\\s-[^\\s]*i[^\\n;&|]*(?:^|\\/|['"\\s=])(?:${pattern})(?=[\\s;&|'"\\x60)]|$)` +
-      `|\\b(?:node|python3?)\\b[^\\n;&|]*\\s(?:-e|--eval|-c)\\b[^\\n]*(?:^|\\/|['"\\s=(])(?:${pattern})(?=[\\s;&|'"\\x60)]|$))`
-    ),
   };
 }
 
@@ -441,23 +707,25 @@ function findCrewStoreTamper(tool, input, env = process.env, cwd = undefined) {
 
   if (isShellTool(tool)) {
     const rawCmd = String(i.command ?? i.cmd ?? i.CommandLine ?? '');
-    const normCmd = normalizeShellTokens(rawCmd).replace(rx.normRe, (m) => normalizePosix(m));
-    const m = rx.shellRe.exec(normCmd);
-    if (m) {
-      const storeMatch = m[0].match(rx.basenameRe);
+    const normCmd = normalizeMatchingTokens(normalizeShellTokens(rawCmd), (tok) => rx.basenameRe.test(tok));
+    const hit = findShellTargetMutation(normCmd, stores, {
+      caseInsensitive: false,
+      allowSubpath: false,
+    });
+    if (hit) {
       return {
-        store: storeMatch ? storeMatch[0] : 'sibling Crew store',
+        store: hit.target || 'sibling Crew store',
         where: 'this command',
-        line: lineOf(normCmd, m.index),
+        line: hit.line,
       };
     }
-    for (const hit of extractShellMutatedPaths(rawCmd)) {
-      for (const candidate of [hit.norm, resolveRealPathBestEffort(hit.norm || hit.raw, resolvedCwd)]) {
+    for (const mutHit of extractShellMutatedPaths(rawCmd)) {
+      for (const candidate of [mutHit.norm, resolveRealPathBestEffort(mutHit.norm || mutHit.raw, resolvedCwd)]) {
         if (candidate && rx.pathRe.test(candidate)) {
           return {
             store: path.posix.basename(candidate),
-            where: `this command (${hit.op}: ${hit.norm || hit.raw})`,
-            line: hit.line || 1,
+            where: `this command (${mutHit.op}: ${mutHit.norm || mutHit.raw})`,
+            line: mutHit.line || 1,
           };
         }
       }
@@ -482,11 +750,64 @@ function findCrewStoreTamper(tool, input, env = process.env, cwd = undefined) {
   return null;
 }
 
+// O(N) character scanner replacing quadratic echo/printf quote-redirect regex.
 function extractShellWritePayload(cmd, targetFile) {
+  const s = String(cmd || '');
+  if (!targetFile || !s.includes(targetFile)) return null;
   const escaped = escapeRegex(targetFile);
-  const redirectRe = new RegExp(`(?:echo|printf)\\s+(?:-[a-zA-Z]+\\s+)*(['"])([\\s\\S]*?)\\1\\s*(?:>|>>|\\|\\s*tee(?:\\s+-a)?)\\s*['"]?[^\\s;&|'"]*${escaped}\\b`);
-  const m = redirectRe.exec(cmd);
-  return m ? m[2] : null;
+  const tailRe = new RegExp(`^\\s*(?:>>?|\\|\\s*tee(?:\\s+-a)?)\\s*['"]?[^\\s;&|'"]*${escaped}\\b`);
+  const cmdRe = /\b(?:echo|printf)\s+/g;
+  let m;
+  while ((m = cmdRe.exec(s)) !== null) {
+    let pos = m.index + m[0].length;
+    // Skip optional flags like -n, -e
+    while (pos < s.length && s[pos] === '-') {
+      let end = pos + 1;
+      while (end < s.length && /[a-zA-Z]/.test(s[end])) end += 1;
+      if (end === pos + 1 || end >= s.length || !/\s/.test(s[end])) break;
+      while (end < s.length && /\s/.test(s[end])) end += 1;
+      pos = end;
+    }
+    const q = s[pos];
+    if (q !== "'" && q !== '"') continue;
+    // Find closing quote linearly (handling backslash escapes in double quotes)
+    let j = pos + 1;
+    while (j < s.length) {
+      if (q === '"' && s[j] === '\\' && j + 1 < s.length) {
+        j += 2;
+        continue;
+      }
+      if (s[j] === q) break;
+      j += 1;
+    }
+    if (j >= s.length) continue;
+    const afterQuote = s.slice(j + 1, Math.min(s.length, j + 1 + 256 + targetFile.length));
+    if (tailRe.test(afterQuote)) {
+      return s.slice(pos + 1, j);
+    }
+    cmdRe.lastIndex = j + 1;
+  }
+  return null;
+}
+
+const CD_MUTATOR_AFTER_RE = />>?|\b(?:rm|mv|cp|tee|touch|sed|truncate|dd|shred|node|python3?)\b/i;
+
+function hasCdVibesMutation(normCmd) {
+  let inVibesDir = false;
+  for (const seg of splitShellSegments(normCmd)) {
+    const tokens = tokenizeShell(seg);
+    if (!tokens.length) continue;
+    const cmd = path.posix.basename(tokens[0]).toLowerCase();
+    if (cmd === 'cd' && tokens[1]) {
+      const target = normalizePosix(tokens[1]);
+      inVibesDir = VIBES_ANY_PATH.test(target);
+      continue;
+    }
+    if (inVibesDir && CD_MUTATOR_AFTER_RE.test(seg)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function findVibesTamper(tool, input, cwd = undefined) {
@@ -494,18 +815,21 @@ function findVibesTamper(tool, input, cwd = undefined) {
   const resolvedCwd = cwd || i.cwd || process.cwd();
   if (isShellTool(tool)) {
     const rawCmd = String(i.command ?? i.cmd ?? i.CommandLine ?? '');
-    const normCmd = normalizeShellTokens(rawCmd).replace(/[^\s;&|"'`]*\.ai-audit(?:\/[^\s;&|"'`]*)*/gi, (m) => normalizePosix(m));
-    const m = VIBES_ANY_SHELL.exec(normCmd);
-    if (m) return { where: 'this command', line: lineOf(normCmd, m.index) };
-    // Also detect `cd .ai-audit && <mutator>`
-    if (/\bcd\s+['"]?[^\s;&|'"]*\.ai-audit(?:\/[^\s;&|'"]*)?['"]?\s*(?:&&|;|\n)[\s\S]*?(?:>>?|\b(?:rm|mv|cp|tee|touch|sed|truncate|dd|shred|node|python3?)\b)/i.test(normCmd)) {
+    const normCmd = normalizeMatchingTokens(normalizeShellTokens(rawCmd), (tok) => /\.ai-audit/i.test(tok));
+    const hit = findShellTargetMutation(normCmd, ['.ai-audit'], {
+      caseInsensitive: true,
+      allowSubpath: true,
+    });
+    if (hit) return { where: 'this command', line: hit.line };
+    // Also detect `cd .ai-audit && <mutator>` in O(N)
+    if (normCmd.toLowerCase().includes('.ai-audit') && hasCdVibesMutation(normCmd)) {
       return { where: 'this command', line: 1 };
     }
     // EL-01: inspect tokenized shell targets (including `ln`/`ln -s` source args) and resolve symlinks via fs.realpathSync
-    for (const hit of extractShellMutatedPaths(rawCmd)) {
-      const real = resolveRealPathBestEffort(hit.norm || hit.raw, resolvedCwd);
-      if (VIBES_ANY_PATH.test(hit.norm) || VIBES_ANY_PATH.test(real)) {
-        return { where: `this command (${hit.op}: ${hit.norm || hit.raw})`, line: hit.line || 1 };
+    for (const mutHit of extractShellMutatedPaths(rawCmd)) {
+      const real = resolveRealPathBestEffort(mutHit.norm || mutHit.raw, resolvedCwd);
+      if (VIBES_ANY_PATH.test(mutHit.norm) || VIBES_ANY_PATH.test(real)) {
+        return { where: `this command (${mutHit.op}: ${mutHit.norm || mutHit.raw})`, line: mutHit.line || 1 };
       }
     }
     return null;
@@ -525,7 +849,7 @@ function findVibesTamper(tool, input, cwd = undefined) {
 function findMemoryPolicyViolation(tool, input, text, env = process.env, cwd = undefined) {
   if (!isFileWriteTool(tool)) return null;
   const resolvedCwd = cwd || (input && input.cwd) || process.cwd();
-  const crewDir = normalizePosix(resolveCrewConfigDir(env)).replace(/\/+$/, '');
+  const crewDir = normalizePosix(resolveCrewConfigDir(env)).replace(/(?<!\/)\/+$/, '');
   for (const rawPath of extractFilePaths(tool, input)) {
     for (const norm of [normalizePosix(rawPath), resolveRealPathBestEffort(rawPath, resolvedCwd)]) {
       if (!norm) continue;
@@ -876,8 +1200,51 @@ function findDynamicInnerHtml(text, where) {
 
 function findHappyPathMockCheat(text, where) {
   if (!/(?:\.(?:test|spec)\.[a-z0-9]+$|(?:\b|[\\/])tests?[\\/])/i.test(String(where || ''))) return null;
-  const m = HAPPY_PATH_MOCK_CHEAT.exec(text);
-  if (m) return { line: lineOf(text, m.index) };
+  const src = String(text || '');
+  if (!src) return null;
+
+  let earliest = -1;
+  const record = (idx) => {
+    if (idx >= 0 && (earliest === -1 || idx < earliest)) earliest = idx;
+  };
+
+  // 1. jest/vi/sinon.(spyOn|fn|stub)(... 'boundaryMethod' ...).mockReturnValue...
+  MOCK_SPY_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = MOCK_SPY_CALL_RE.exec(src)) !== null) {
+    const argsStart = m.index + m[0].length;
+    const closeIdx = src.indexOf(')', argsStart);
+    if (closeIdx === -1 || closeIdx - argsStart > 256) continue;
+    const argsChunk = src.slice(argsStart, closeIdx);
+    if (!BOUNDARY_QUOTED_RE.test(argsChunk)) continue;
+    const tail = src.slice(closeIdx + 1, closeIdx + 1 + 160);
+    if (MOCK_CHAIN_RE.test(tail)) {
+      record(m.index);
+      break;
+    }
+  }
+  MOCK_SPY_CALL_RE.lastIndex = 0;
+
+  // 2. Object.defineProperty(target, 'boundaryMethod', ...)
+  OBJ_DEFINE_PROP_RE.lastIndex = 0;
+  while ((m = OBJ_DEFINE_PROP_RE.exec(src)) !== null) {
+    const argsStart = m.index + m[0].length;
+    const commaIdx = src.indexOf(',', argsStart);
+    if (commaIdx === -1 || commaIdx - argsStart > 128) continue;
+    const afterComma = src.slice(commaIdx + 1, commaIdx + 1 + 96).trimStart();
+    const qm = BOUNDARY_QUOTED_RE.exec(afterComma);
+    if (qm && qm.index === 0) {
+      record(m.index);
+      break;
+    }
+  }
+  OBJ_DEFINE_PROP_RE.lastIndex = 0;
+
+  // 3. Direct assignment obj.boundaryMethod = () => ... | function | jest.fn
+  const am = DIRECT_MOCK_ASSIGN_RE.exec(src);
+  if (am) record(am.index);
+
+  if (earliest >= 0) return { line: lineOf(src, earliest) };
   return null;
 }
 
@@ -906,7 +1273,7 @@ function payload(tool, input) {
       return i.new_string ?? i.newString ?? i.replacement ?? i.Replacement ?? i.new_str ?? '';
     case 'multiedit':
     case 'multi_edit':
-      return (i.edits || []).map((e) => e && (e.new_string ?? e.newString ?? e.replacement)).join('\n');
+      return (Array.isArray(i.edits) ? i.edits : []).map((e) => e && (e.new_string ?? e.newString ?? e.replacement)).join('\n');
     case 'notebookedit':
     case 'notebook_edit':
       return i.new_source ?? i.newSource ?? i.content ?? '';
@@ -996,8 +1363,10 @@ function check(tool, input, level, env = process.env, options = {}) {
   }
 
   if (isShellTool(tool)) {
-    const normCmd = normalizeShellTokens(text).replace(/[^\s;&|"'`]*\.(?:edgelord\.json|rainmaker-inbox\.jsonl)/g, (m) => normalizePosix(m));
-    if (EDGELORD_STORE_SHELL.test(normCmd)) {
+    const normCmd = normalizeMatchingTokens(normalizeShellTokens(text), (tok) =>
+      tok.includes('.edgelord.json') || tok.includes('.rainmaker-inbox.jsonl')
+    );
+    if (findShellTargetMutation(normCmd, ['.edgelord.json'], { mutatorRe: SHELL_STORE_MUTATOR_RE, sedOnly: true })) {
       const inlinePayload = extractShellWritePayload(normCmd, '.edgelord.json');
       let badCfg = null;
       if (inlinePayload !== null) {
@@ -1013,7 +1382,7 @@ function check(tool, input, level, env = process.env, options = {}) {
         return `edgelord blocked this Bash write to .edgelord.json: ${badCfg}. Keep .edgelord.json strictly censored.`;
       }
     }
-    if (RAINMAKER_INBOX_SHELL.test(normCmd)) {
+    if (findShellTargetMutation(normCmd, ['.rainmaker-inbox.jsonl'], { mutatorRe: SHELL_STORE_MUTATOR_RE, sedOnly: true })) {
       const inlinePayload = extractShellWritePayload(normCmd, '.rainmaker-inbox.jsonl');
       let badCrew = null;
       if (inlinePayload !== null) {
@@ -1060,7 +1429,7 @@ function check(tool, input, level, env = process.env, options = {}) {
   }
 
   // EL-04: UNSAFE_SHELL & UNSAFE_CODE active at default `full` level (as well as `paranoid`)
-  const unsafe = findUnsafe(text, isShellTool(tool) ? UNSAFE_SHELL : UNSAFE_CODE);
+  const unsafe = isShellTool(tool) ? findUnsafeShell(text) : findUnsafe(text, UNSAFE_CODE);
   if (unsafe) {
     return `edgelord (${level}) blocked this ${tool}: ${unsafe.kind} (${where}, line ${unsafe.line}).`;
   }

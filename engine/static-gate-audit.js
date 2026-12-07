@@ -33,6 +33,9 @@ const {
 } = require('../hooks/campaign');
 
 const MAX_FILE_BYTES = 1024 * 1024; // 1 MiB per scanned file
+const MAX_TOTAL_AUDIT_BYTES = 16 * 1024 * 1024; // 16 MiB total bytes read per auditDiff run
+const DEFAULT_AUDIT_DEADLINE_MS = 30000;
+const MAX_AUDIT_LINE_LENGTH = 16384;
 const MAX_AUDIT_SUMMARY_BYTES = 8192; // 8 KiB hard UTF-8 cap (including trailing LF)
 const MAX_TARGET_FILES = 1000;
 const MAX_FINDINGS_PER_DETECTOR_PER_FILE = 64;
@@ -42,11 +45,28 @@ const BINARY_SAMPLE_CHARS = 8192;
 const GIT_TIMEOUT_MS = 15000;
 const GIT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
+const LOCKFILE_BASENAMES = Object.freeze(
+  new Set([
+    'package-lock.json',
+    'yarn.lock',
+    'pnpm-lock.yaml',
+    'cargo.lock',
+    'poetry.lock',
+    'composer.lock',
+    'gemfile.lock',
+    'go.sum',
+    'pipfile.lock',
+    'uv.lock',
+    'bun.lock',
+    'bun.lockb',
+  ])
+);
+
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/~^:-]{0,127}$/;
 
 // Scrubs Crew wire tags and untrusted prompt frames from untrusted source snippets.
 const WIRE_TAG_RE =
-  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
+  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]{1,64}(?:[^A-Z0-9_\]-][^\]]{0,512})?\]|<\/?untrusted_[a-z0-9_-]{1,64}(?:[^a-z0-9_>-][^>]{0,512})?>/gi;
 
 // Redaction patterns aligned with hooks/guard.js so raw matched PAN/SSN/secret values never appear in output.
 const REDACT_SSN_RE =
@@ -59,24 +79,24 @@ const REDACT_PRIVATE_KEY_SINGLE_RE =
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/;
 const NAMED_SECRET_SINGLE_BY_KIND = Object.freeze({
   'AWS access key': /\b(?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{16}\b/,
-  'GitHub token': /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/,
-  'Slack token': /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  'Stripe live key': /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/,
+  'GitHub token': /\b(?:gh[pousr]_[A-Za-z0-9]{20,256}|github_pat_[A-Za-z0-9_]{20,256})\b/,
+  'Slack token': /\bxox[abprs]-[A-Za-z0-9-]{10,256}/,
+  'Stripe live key': /\b(?:sk|rk)_live_[A-Za-z0-9]{20,256}/,
   'Google API key': /\bAIza[0-9A-Za-z_-]{35}\b/,
-  'Anthropic API key': /\bsk-ant-[A-Za-z0-9_-]{20,}/,
-  'OpenAI API key': /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)/,
-  'npm token': /\bnpm_[A-Za-z0-9]{20,}\b/,
+  'Anthropic API key': /\bsk-ant-[A-Za-z0-9_-]{20,256}/,
+  'OpenAI API key': /(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,256}|[A-Za-z0-9_-]{0,64}T3BlbkFJ[A-Za-z0-9_-]{1,64})/,
+  'npm token': /\bnpm_[A-Za-z0-9]{20,256}\b/,
 });
 const REDACT_NAMED_SECRET_SRC =
   '(?:' +
     '\\b(?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{16}\\b' +
-    '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b' +
-    '|\\bxox[abprs]-[A-Za-z0-9-]{10,}' +
-    '|\\b(?:sk|rk)_live_[A-Za-z0-9]{20,}' +
+    '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,256}|github_pat_[A-Za-z0-9_]{20,256})\\b' +
+    '|\\bxox[abprs]-[A-Za-z0-9-]{10,256}' +
+    '|\\b(?:sk|rk)_live_[A-Za-z0-9]{20,256}' +
     '|\\bAIza[0-9A-Za-z_-]{35}\\b' +
-    '|\\bsk-ant-[A-Za-z0-9_-]{20,}' +
-    '|\\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]*T3BlbkFJ[A-Za-z0-9_-]+)' +
-    '|\\bnpm_[A-Za-z0-9]{20,}\\b' +
+    '|\\bsk-ant-[A-Za-z0-9_-]{20,256}' +
+    '|(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,256}|[A-Za-z0-9_-]{0,64}T3BlbkFJ[A-Za-z0-9_-]{1,64})' +
+    '|\\bnpm_[A-Za-z0-9]{20,256}\\b' +
   ')';
 const REDACT_NAMED_SECRET_RE = new RegExp(REDACT_NAMED_SECRET_SRC, 'g');
 const REDACT_NAMED_SECRET_SINGLE_RE = new RegExp(REDACT_NAMED_SECRET_SRC);
@@ -204,7 +224,8 @@ function slugifyRule(raw, fallback = 'static-gate-violation') {
   const s = String(raw || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/^-+/, '')
+    .replace(/(?<!-)-+$/, '')
     .slice(0, 48);
   return s || fallback;
 }
@@ -763,14 +784,23 @@ function auditText(content, targetPath, options = {}) {
       : formatSafeDisplayPath(path.resolve(options.cwd || process.cwd(), detectPath), options.cwd);
 
   if (!text) return [];
-  const origLines = text.split('\n');
+  const rawLines = text.split('\n');
+  let clippedAny = false;
+  const origLines = rawLines.map((line) => {
+    if (line.length > MAX_AUDIT_LINE_LENGTH) {
+      clippedAny = true;
+      return line.slice(0, MAX_AUDIT_LINE_LENGTH);
+    }
+    return line;
+  });
+  const scanText = clippedAny ? origLines.join('\n') : text;
 
   const rawFindings = [
-    ...scanDlpFindings(text, origLines, displayFile),
-    ...scanSecretFindings(text, origLines, displayFile),
-    ...scanUnsafeCodeFindings(text, origLines, displayFile),
-    ...scanDomXssFindings(text, origLines, detectPath, displayFile),
-    ...scanMockCheatFindings(text, origLines, detectPath, displayFile),
+    ...scanDlpFindings(scanText, origLines, displayFile),
+    ...scanSecretFindings(scanText, origLines, displayFile),
+    ...scanUnsafeCodeFindings(scanText, origLines, displayFile),
+    ...scanDomXssFindings(scanText, origLines, detectPath, displayFile),
+    ...scanMockCheatFindings(scanText, origLines, detectPath, displayFile),
   ];
 
   rawFindings.sort(compareFindings);
@@ -810,6 +840,15 @@ function auditFile(rawFilePath, options = {}) {
     Number.isInteger(options.maxFileBytes) && options.maxFileBytes > 0
       ? Math.min(options.maxFileBytes, MAX_FILE_BYTES)
       : MAX_FILE_BYTES;
+  const maxTotalBytes =
+    Number.isInteger(options.maxTotalBytes) && options.maxTotalBytes > 0
+      ? Math.min(options.maxTotalBytes, MAX_TOTAL_AUDIT_BYTES)
+      : MAX_TOTAL_AUDIT_BYTES;
+  const deadlineMs =
+    Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+      ? Math.max(50, Math.min(120000, Math.floor(options.deadlineMs)))
+      : DEFAULT_AUDIT_DEADLINE_MS;
+  const deadlineAt = Date.now() + deadlineMs;
   const allowMissing = options.allowMissing === true;
   const allowNonRegularSkip = options.allowNonRegularSkip === true;
 
@@ -850,7 +889,10 @@ function auditFile(rawFilePath, options = {}) {
     return { scanned: false, skipped: true, skipReason: 'oversized', file: displayFile, findings: [] };
   }
   if (isBinaryExtension(absPath)) {
-    return { scanned: false, skipped: true, skipReason: 'binary', file: displayFile, findings: [] };
+    return { scanned: false, skipped: true, skipReason: 'binary', file: displayFile, findings: [], bytesRead: 0 };
+  }
+  if (options.skipLockfiles === true && LOCKFILE_BASENAMES.has(path.basename(absPath).toLowerCase())) {
+    return { scanned: false, skipped: true, skipReason: 'lockfile', file: displayFile, findings: [], bytesRead: 0 };
   }
 
   let content;
@@ -862,20 +904,21 @@ function auditFile(rawFilePath, options = {}) {
       throw wrapFsError(err, 'SYMLINK_REJECTED');
     }
     if (/exceeds .* limit/i.test(msg)) {
-      return { scanned: false, skipped: true, skipReason: 'oversized', file: displayFile, findings: [] };
+      return { scanned: false, skipped: true, skipReason: 'oversized', file: displayFile, findings: [], bytesRead: 0 };
     }
     if (err && err.code === 'ENOENT' && allowMissing) {
-      return { scanned: false, skipped: true, skipReason: 'missing', file: displayFile, findings: [] };
+      return { scanned: false, skipped: true, skipReason: 'missing', file: displayFile, findings: [], bytesRead: 0 };
     }
     throw wrapFsError(err, 'READ_FAILED');
   }
 
+  const bytesRead = Buffer.byteLength(content, 'utf8');
   if (isBinaryText(content)) {
-    return { scanned: false, skipped: true, skipReason: 'binary', file: displayFile, findings: [] };
+    return { scanned: false, skipped: true, skipReason: 'binary', file: displayFile, findings: [], bytesRead };
   }
 
   const findings = auditText(content, detectPath, { cwd, displayFile });
-  return { scanned: true, skipped: false, skipReason: null, file: displayFile, findings };
+  return { scanned: true, skipped: false, skipReason: null, file: displayFile, findings, bytesRead };
 }
 
 // ============================================================================
@@ -922,9 +965,19 @@ function enforceSummaryBudgetAndOpsec(summary, maxBytes = MAX_AUDIT_SUMMARY_BYTE
   let { json, bytes } = finalizeSummaryBytes(summary);
 
   const trimToBudget = () => {
-    while (bytes > budget && Array.isArray(summary.findings) && summary.findings.length > 0) {
-      summary.findings.pop();
+    if (bytes > budget && Array.isArray(summary.findings) && summary.findings.length > 0) {
+      const full = summary.findings;
       summary.truncated = true;
+      let lo = 0;
+      let hi = full.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        summary.findings = full.slice(0, mid);
+        const probe = finalizeSummaryBytes(summary);
+        if (probe.bytes <= budget) lo = mid;
+        else hi = mid - 1;
+      }
+      summary.findings = full.slice(0, lo);
       ({ json, bytes } = finalizeSummaryBytes(summary));
     }
     if (bytes > budget && typeof summary.outPath === 'string' && summary.outPath.length > 48) {
@@ -1027,6 +1080,15 @@ function auditDiff(options = {}) {
     Number.isInteger(options.maxFileBytes) && options.maxFileBytes > 0
       ? Math.min(options.maxFileBytes, MAX_FILE_BYTES)
       : MAX_FILE_BYTES;
+  const maxTotalBytes =
+    Number.isInteger(options.maxTotalBytes) && options.maxTotalBytes > 0
+      ? Math.min(options.maxTotalBytes, MAX_TOTAL_AUDIT_BYTES)
+      : MAX_TOTAL_AUDIT_BYTES;
+  const deadlineMs =
+    Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+      ? Math.max(50, Math.min(120000, Math.floor(options.deadlineMs)))
+      : DEFAULT_AUDIT_DEADLINE_MS;
+  const deadlineAt = Date.now() + deadlineMs;
 
   const hasExplicitFiles =
     options.files !== undefined && options.files !== null &&
@@ -1060,6 +1122,8 @@ function auditDiff(options = {}) {
 
   let filesScanned = 0;
   let filesSkipped = 0;
+  let totalBytesRead = 0;
+  let scanBudgetTruncated = false;
   const allFindings = [];
   const countsByCategory = {
     'source-dlp': 0,
@@ -1070,14 +1134,28 @@ function auditDiff(options = {}) {
   };
 
   for (const target of orderedTargets) {
+    if (totalBytesRead >= maxTotalBytes || Date.now() >= deadlineAt) {
+      filesSkipped += 1;
+      scanBudgetTruncated = true;
+      continue;
+    }
+    const remainingBytes = Math.max(1, maxTotalBytes - totalBytesRead);
+    const effectiveFileCap = Math.min(maxFileBytes, remainingBytes);
     const res = auditFile(target.raw, {
       cwd,
-      maxFileBytes,
+      maxFileBytes: effectiveFileCap,
       allowMissing: mode === 'git-diff',
       allowNonRegularSkip: mode === 'git-diff',
+      skipLockfiles: mode === 'git-diff',
     });
+    if (Number.isFinite(res.bytesRead) && res.bytesRead > 0) {
+      totalBytesRead += res.bytesRead;
+    }
     if (res.skipped) {
       filesSkipped += 1;
+      if (res.skipReason === 'oversized' && effectiveFileCap < maxFileBytes) {
+        scanBudgetTruncated = true;
+      }
       continue;
     }
     filesScanned += 1;
@@ -1122,19 +1200,25 @@ function auditDiff(options = {}) {
     faultCount,
     countsByCategory,
     ...(safeOutPath ? { outPath: safeOutPath } : {}),
-    truncated: false,
+    truncated: scanBudgetTruncated,
     outputBytes: 0,
     findings: [],
   };
 
   const budget = maxBytes - 1;
-  for (const item of sanitizedFindings) {
-    summary.findings.push(item);
-    const { bytes } = finalizeSummaryBytes(summary);
-    if (bytes > budget) {
-      summary.findings.pop();
+  if (sanitizedFindings.length > 0) {
+    summary.findings = sanitizedFindings.slice();
+    if (finalizeSummaryBytes(summary).bytes > budget) {
       summary.truncated = true;
-      break;
+      let lo = 0;
+      let hi = sanitizedFindings.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        summary.findings = sanitizedFindings.slice(0, mid);
+        if (finalizeSummaryBytes(summary).bytes <= budget) lo = mid;
+        else hi = mid - 1;
+      }
+      summary.findings = sanitizedFindings.slice(0, lo);
     }
   }
   if (summary.findings.length < sanitizedFindings.length) {

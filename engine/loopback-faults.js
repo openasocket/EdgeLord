@@ -721,24 +721,35 @@ function sanitizeExtraString(str) {
   return str;
 }
 
-function sanitizeExtraValue(value, depth = 0) {
-  if (depth > 6 || value === null || value === undefined) return value;
+const MAX_EXTRA_WALK_NODES = 4096;
+
+function sanitizeExtraValue(value, depth = 0, seen = new WeakSet(), budget = { nodes: 0 }) {
+  if (value === null || value === undefined) return value;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
   if (typeof value === 'string') return sanitizeExtraString(value);
-  if (Array.isArray(value)) {
-    return value.slice(0, 64).map((item) => sanitizeExtraValue(item, depth + 1));
-  }
+  if (depth > 6 || budget.nodes >= MAX_EXTRA_WALK_NODES) return '[truncated]';
   if (typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-      const safeKey = findSensitiveViolation(key) ? '[redacted]' : key;
-      const v = value[key];
-      if (v === undefined) continue;
-      out[safeKey] = sanitizeExtraValue(v, depth + 1);
+    if (seen.has(value)) return '[circular]';
+    seen.add(value);
+    budget.nodes += 1;
+    try {
+      if (Array.isArray(value)) {
+        return value.slice(0, 64).map((item) => sanitizeExtraValue(item, depth + 1, seen, budget));
+      }
+      const out = {};
+      for (const key of Object.keys(value)) {
+        if (budget.nodes >= MAX_EXTRA_WALK_NODES) break;
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        const safeKey = findSensitiveViolation(key) ? '[redacted]' : key;
+        const v = value[key];
+        if (v === undefined) continue;
+        out[safeKey] = sanitizeExtraValue(v, depth + 1, seen, budget);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return sanitizeExtraString(String(value));
 }
@@ -779,8 +790,17 @@ function finalizeBoundedSummary(rawReport, extraFields, options = {}) {
         delete summary[dropKey];
       }
     }
-    while (Array.isArray(summary.minimalReproducers) && summary.minimalReproducers.length > 0 && measure() > maxBytes) {
-      summary.minimalReproducers.pop();
+    if (Array.isArray(summary.minimalReproducers) && summary.minimalReproducers.length > 0 && measure() > maxBytes) {
+      const full = summary.minimalReproducers;
+      let lo = 0;
+      let hi = full.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        summary.minimalReproducers = full.slice(0, mid);
+        if (measure() <= maxBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      summary.minimalReproducers = full.slice(0, lo);
     }
     for (const optKey of ['reason', 'installHint', 'tool']) {
       if (measure() <= maxBytes) break;

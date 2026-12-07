@@ -482,8 +482,14 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
     return current;
   };
 
-  const shrinkStructuredSync = (value, customTest) => {
+  const MAX_SHRINK_DEPTH = 16;
+
+  const shrinkStructuredSync = (value, customTest, depth = 0, seen = new WeakSet()) => {
     const check = customTest || test;
+    if (depth >= MAX_SHRINK_DEPTH || value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    try {
     if (Array.isArray(value)) {
       let current = [...value];
       if (current.length === 0) return current;
@@ -541,7 +547,7 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
             const nextArr = [...current];
             nextArr[i] = candElem;
             return check(nextArr);
-          });
+          }, depth + 1, seen);
         }
       }
       return current;
@@ -605,7 +611,7 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
           const shrunkVal = shrinkStringWithWrapperSync(val, (candStr) => check(cloneWithKeyValue(current, k, candStr)));
           current = cloneWithKeyValue(current, k, shrunkVal);
         } else if (Array.isArray(val) || isPlainObject(val)) {
-          const shrunkVal = shrinkStructuredSync(val, (candVal) => check(cloneWithKeyValue(current, k, candVal)));
+          const shrunkVal = shrinkStructuredSync(val, (candVal) => check(cloneWithKeyValue(current, k, candVal)), depth + 1, seen);
           current = cloneWithKeyValue(current, k, shrunkVal);
         }
       }
@@ -613,6 +619,9 @@ function shrinkFaultInput(failingInput, predicateFn, options = {}) {
     }
 
     return value;
+    } finally {
+      seen.delete(value);
+    }
   };
 
   const shrinkStringWithWrapperSync = (str, wrapperCheck) => {
@@ -775,8 +784,14 @@ async function shrinkFaultInputAsync(failingInput, predicateFn, ctx) {
     return current;
   };
 
-  const shrinkStructured = async (value, customTest) => {
+  const MAX_SHRINK_DEPTH_ASYNC = 16;
+
+  const shrinkStructured = async (value, customTest, depth = 0, seen = new WeakSet()) => {
     const check = customTest || test;
+    if (depth >= MAX_SHRINK_DEPTH_ASYNC || value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    try {
     if (Array.isArray(value)) {
       let current = [...value];
       if (current.length === 0) return current;
@@ -827,7 +842,7 @@ async function shrinkFaultInputAsync(failingInput, predicateFn, ctx) {
             const nextArr = [...current];
             nextArr[i] = candElem;
             return check(nextArr);
-          });
+          }, depth + 1, seen);
         }
       }
       return current;
@@ -889,7 +904,9 @@ async function shrinkFaultInputAsync(failingInput, predicateFn, ctx) {
           current = cloneWithKeyValue(current, k, shrunkVal);
         } else if (Array.isArray(val) || isPlainObject(val)) {
           const shrunkVal = await shrinkStructured(val, async (candVal) =>
-            check(cloneWithKeyValue(current, k, candVal))
+            check(cloneWithKeyValue(current, k, candVal)),
+            depth + 1,
+            seen
           );
           current = cloneWithKeyValue(current, k, shrunkVal);
         }
@@ -898,6 +915,9 @@ async function shrinkFaultInputAsync(failingInput, predicateFn, ctx) {
     }
 
     return value;
+    } finally {
+      seen.delete(value);
+    }
   };
 
   let minimized = failingInput;
@@ -1382,7 +1402,7 @@ async function runCrashRecoveryChaos(options = {}) {
     ];
 
     // (b) Zero-byte / trailing-garbage / non-LF corruption.
-    const trimmedNoLf = sampleText.replace(/[\r\n]+$/, '');
+    const trimmedNoLf = sampleText.replace(/(?<![\r\n])[\r\n]+$/, '');
     const corruptions = [
       { name: 'zero-byte', group: 'corruption', buf: Buffer.alloc(0) },
       {
@@ -1688,7 +1708,7 @@ function parseCargoFuzzOutput(stdout = '', stderr = '') {
   }
 
   let reproducerBase64 = null;
-  const b64Match = combined.match(/^\s*Base64:\s*([A-Za-z0-9+/=]{1,256})\s*$/m);
+  const b64Match = combined.match(/^[ \t]*Base64:[ \t]*([A-Za-z0-9+/=]{1,256})[ \t]*$/m);
   if (b64Match && b64Match[1] && !findSensitiveViolation(b64Match[1])) {
     reproducerBase64 = b64Match[1].slice(0, 160);
   }
@@ -2372,9 +2392,18 @@ function compactSummary(report = {}, options = {}) {
       }
     }
 
-    // Pass 2: pop reproducers from tail until under budget.
-    while (summary.minimalReproducers.length > 0 && measure() > maxBytes) {
-      summary.minimalReproducers.pop();
+    // Pass 2: binary-search reproducers prefix length until under budget (O(log N) serializations).
+    if (summary.minimalReproducers.length > 0 && measure() > maxBytes) {
+      const full = summary.minimalReproducers;
+      let lo = 0;
+      let hi = full.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        summary.minimalReproducers = full.slice(0, mid);
+        if (measure() <= maxBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      summary.minimalReproducers = full.slice(0, lo);
     }
 
     // Pass 3: drop optional metadata fields if still over budget.

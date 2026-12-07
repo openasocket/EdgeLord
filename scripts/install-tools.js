@@ -480,8 +480,17 @@ function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
   let line = encode(obj);
   if (Buffer.byteLength(line, 'utf8') > limit) {
     obj.truncated = true;
-    while (Array.isArray(obj.results) && obj.results.length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
-      obj.results = obj.results.slice(0, -1);
+    if (Array.isArray(obj.results) && obj.results.length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
+      const full = obj.results;
+      let lo = 0;
+      let hi = full.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        obj.results = full.slice(0, mid);
+        if (Buffer.byteLength(encode(obj), 'utf8') <= limit) lo = mid;
+        else hi = mid - 1;
+      }
+      obj.results = full.slice(0, lo);
     }
     line = encode(obj);
     if (Buffer.byteLength(line, 'utf8') > limit) {

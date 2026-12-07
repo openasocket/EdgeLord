@@ -108,7 +108,7 @@ const SARIF_VALIDATION_CODES = new Set([
   'INVALID_OUT_DIR',
 ]);
 const CLI_WIRE_TAG_RE =
-  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
+  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]{1,64}(?:[^A-Z0-9_\]-][^\]]{0,512})?\]|<\/?untrusted_[a-z0-9_-]{1,64}(?:[^a-z0-9_>-][^>]{0,512})?>/gi;
 const ALLOWED_STREAMS = new Set(['downstream', 'upstream']);
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const SAFE_CHECKS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:,[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
@@ -201,8 +201,11 @@ function sanitizeBrief(raw, maxLen = 200) {
   return cleaned;
 }
 
-function sanitizeJsonValue(value, depth = 0) {
-  if (depth > 8) return '[truncated]';
+const MAX_CLI_WALK_NODES = 4096;
+
+function sanitizeJsonValue(value, depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || state.nodes >= MAX_CLI_WALK_NODES) return '[truncated]';
+  state.nodes += 1;
   if (value === null || value === undefined) return value;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') {
@@ -211,16 +214,19 @@ function sanitizeJsonValue(value, depth = 0) {
   if (typeof value === 'string') {
     return sanitizeBrief(value, 240);
   }
-  if (Array.isArray(value)) {
-    return value.slice(0, 32).map((item) => sanitizeJsonValue(item, depth + 1));
-  }
   if (typeof value === 'object') {
+    if (seen.has(value)) return '[circular]';
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.slice(0, 32).map((item) => sanitizeJsonValue(item, depth + 1, seen, state));
+    }
     const out = {};
     for (const key of Object.keys(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
+      if (state.nodes >= MAX_CLI_WALK_NODES) break;
       const v = value[key];
       if (v === undefined) continue;
-      out[key] = sanitizeJsonValue(v, depth + 1);
+      out[key] = sanitizeJsonValue(v, depth + 1, seen, state);
     }
     return out;
   }
@@ -249,41 +255,50 @@ function truncateUtf8Str(str, maxBytes) {
   return s.slice(0, cut);
 }
 
-function maskSafeLoopbackInPlan(value, depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return value;
+function maskSafeLoopbackInPlan(value, depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || value === null || value === undefined || state.nodes >= MAX_CLI_WALK_NODES) return value;
+  state.nodes += 1;
   if (typeof value === 'string') {
     return value
       .replace(LOOPBACK_URL_MASK_RE, '<loopback-url> ')
       .replace(LOOPBACK_ADDR_MASK_RE, '<loopback-addr>');
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => maskSafeLoopbackInPlan(item, depth + 1));
-  }
   if (typeof value === 'object') {
+    if (seen.has(value)) return '[circular]';
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.map((item) => maskSafeLoopbackInPlan(item, depth + 1, seen, state));
+    }
     const out = {};
     for (const key of Object.keys(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      out[key] = maskSafeLoopbackInPlan(value[key], depth + 1);
+      if (state.nodes >= MAX_CLI_WALK_NODES) break;
+      out[key] = maskSafeLoopbackInPlan(value[key], depth + 1, seen, state);
     }
     return out;
   }
   return value;
 }
 
-function hasSensitiveLeafInObject(value, depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return false;
+function hasSensitiveLeafInObject(value, depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || value === null || value === undefined || state.nodes >= MAX_CLI_WALK_NODES) return false;
+  state.nodes += 1;
   if (typeof value === 'string') {
     return Boolean(findSecret(value, 'full') || findSourceDlpViolation(value));
   }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (hasSensitiveLeafInObject(item, depth + 1)) return true;
-    }
-    return false;
-  }
   if (typeof value === 'object') {
+    if (seen.has(value)) return false;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (state.nodes >= MAX_CLI_WALK_NODES) break;
+        if (hasSensitiveLeafInObject(item, depth + 1, seen, state)) return true;
+      }
+      return false;
+    }
     for (const k of Object.keys(value)) {
-      if (hasSensitiveLeafInObject(value[k], depth + 1)) return true;
+      if (state.nodes >= MAX_CLI_WALK_NODES) break;
+      if (hasSensitiveLeafInObject(value[k], depth + 1, seen, state)) return true;
     }
   }
   return false;
@@ -361,8 +376,20 @@ function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
       }
     }
     for (const arrKey of ['minimalReproducers', 'findings', 'reproducers', 'records']) {
-      while (Array.isArray(obj[arrKey]) && obj[arrKey].length > 0 && Buffer.byteLength(encode(obj), 'utf8') > limit) {
-        obj[arrKey] = obj[arrKey].slice(0, -1);
+      if (!Array.isArray(obj[arrKey]) || obj[arrKey].length === 0) continue;
+      if (Buffer.byteLength(encode(obj), 'utf8') <= limit) break;
+      const origArr = obj[arrKey];
+      let lo = 0;
+      let hi = origArr.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        obj[arrKey] = origArr.slice(0, mid);
+        if (Buffer.byteLength(encode(obj), 'utf8') <= limit) lo = mid;
+        else hi = mid - 1;
+      }
+      obj[arrKey] = origArr.slice(0, lo);
+      if (Buffer.byteLength(encode(obj), 'utf8') > limit) {
+        obj[arrKey] = [];
       }
     }
     for (const trimKey of ['error', 'reason', 'installHint', 'usage', 'rawLogPath']) {

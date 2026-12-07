@@ -107,13 +107,13 @@ const LOCAL_ROOTS_PATTERN = '(?:' + ['Users', 'home', 'private', 'var\\/folders'
 const DESCRIPTOR_SENSITIVE_RE = new RegExp(
   '(?:' +
     '(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis(?:s)?):\\/\\/\\S+' +
-    '|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----' +
+    '|-----BEGIN (?:[A-Z0-9 ]{1,32} )?PRIVATE KEY-----' +
     '|\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b' +
-    '|\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\\b' +
-    '|(?:^|[\\s"\'(=:,\\[{])\\/' + LOCAL_ROOTS_PATTERN + '\\/[^\\s"\'<>),\\]]+' +
-    '|(?:^|[\\s"\'(=:,\\[{])~(?:[A-Za-z0-9._-]+)?\\/[^\\s"\'<>),\\]]+' +
-    '|\\b[A-Za-z]:(?:\\\\+|\\/)[^\\s"\'<>),\\]]+' +
-    '|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b' +
+    '|(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\\b' +
+    '|(?:^|[\\s"\'(=:,\\[{])(?<!\\/)\\/{1,3}' + LOCAL_ROOTS_PATTERN + '\\/[^\\s"\'<>),\\]]+' +
+    '|(?:^|[\\s"\'(=:,\\[{])~(?:[A-Za-z0-9._-]{1,64})?\\/[^\\s"\'<>),\\]]+' +
+    '|\\b[A-Za-z]:(?:\\\\{1,4}|\\/)[^\\s"\'<>),\\]]+' +
+    '|(?<![A-Za-z0-9_.+-])[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})+\\b' +
     '|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b' +
   ')',
   'i'
@@ -151,21 +151,30 @@ function safeReadDirLower(dirPath) {
   }
 }
 
-function collectDescriptorStrings(value, out = [], depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return out;
+const MAX_DESCRIPTOR_WALK_NODES = 4096;
+const MAX_REGISTERED_PERSONAS = 256;
+
+function collectDescriptorStrings(value, out = [], depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || value === null || value === undefined || state.nodes >= MAX_DESCRIPTOR_WALK_NODES) return out;
+  state.nodes += 1;
   if (typeof value === 'string') {
     out.push(value);
     return out;
   }
+  if (typeof value !== 'object') return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) collectDescriptorStrings(item, out, depth + 1);
+    for (const item of value) {
+      if (state.nodes >= MAX_DESCRIPTOR_WALK_NODES) break;
+      collectDescriptorStrings(item, out, depth + 1, seen, state);
+    }
     return out;
   }
-  if (typeof value === 'object') {
-    for (const key of Object.keys(value)) {
-      out.push(key);
-      collectDescriptorStrings(value[key], out, depth + 1);
-    }
+  for (const key of Object.keys(value)) {
+    if (state.nodes >= MAX_DESCRIPTOR_WALK_NODES) break;
+    out.push(key);
+    collectDescriptorStrings(value[key], out, depth + 1, seen, state);
   }
   return out;
 }
@@ -289,7 +298,7 @@ function loadRegisteredPersonas(env = process.env) {
     return loaded;
   }
 
-  for (const fileName of entries) {
+  for (const fileName of entries.slice(0, MAX_REGISTERED_PERSONAS)) {
     if (!fileName.endsWith('.json')) continue;
     const expectedId = fileName.slice(0, -'.json'.length);
     if (!PERSONA_ID_RE.test(expectedId) || RESERVED_PERSONA_IDS.has(expectedId)) continue;

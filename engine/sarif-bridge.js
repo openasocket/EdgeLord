@@ -64,7 +64,7 @@ const SAFE_ROUTE_PATH_RE = /^\/[A-Za-z0-9._~:/@!$&'()*+,;=%-]{0,160}$/;
 
 // Scrubs Crew wire tags and untrusted prompt frames from untrusted SARIF text.
 const WIRE_TAG_RE =
-  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
+  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]{1,64}(?:[^A-Z0-9_\]-][^\]]{0,512})?\]|<\/?untrusted_[a-z0-9_-]{1,64}(?:[^a-z0-9_>-][^>]{0,512})?>/gi;
 
 // Scrubs generic inline credential assignments and auth headers that may appear in SARIF messages.
 const INLINE_CREDENTIAL_RE =
@@ -330,9 +330,14 @@ function collectIdentifiersFromText(text, cweSet, cveSet, asvsSet) {
 function collectIdentifiersFromObject(obj, cweSet, cveSet, asvsSet) {
   if (!obj || typeof obj !== 'object') return;
   const props = obj.properties && typeof obj.properties === 'object' ? obj.properties : null;
+  const seen = new WeakSet();
+  let visitedNodes = 0;
+  const MAX_INSPECT_NODES = 512;
+  const MAX_INSPECT_DEPTH = 6;
 
-  const inspectVal = (val, kindHint = '') => {
-    if (val === null || val === undefined) return;
+  const inspectVal = (val, kindHint = '', depth = 0) => {
+    if (val === null || val === undefined || depth > MAX_INSPECT_DEPTH || visitedNodes >= MAX_INSPECT_NODES) return;
+    visitedNodes += 1;
     if (typeof val === 'number' && Number.isInteger(val) && val > 0 && val < 100000) {
       if (kindHint === 'cwe') cweSet.add(`CWE-${val}`);
       return;
@@ -348,7 +353,12 @@ function collectIdentifiersFromObject(obj, cweSet, cveSet, asvsSet) {
       return;
     }
     if (Array.isArray(val)) {
-      for (const item of val.slice(0, 64)) inspectVal(item, kindHint);
+      if (seen.has(val)) return;
+      seen.add(val);
+      for (const item of val.slice(0, 64)) {
+        if (visitedNodes >= MAX_INSPECT_NODES) break;
+        inspectVal(item, kindHint, depth + 1);
+      }
     }
   };
 
@@ -1324,7 +1334,8 @@ function slugifyToken(raw, maxLen = 28, fallback = 'finding') {
   const cleaned = String(raw || '')
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/^-+/, '')
+    .replace(/(?<!-)-+$/, '')
     .replace(/-{2,}/g, '-')
     .slice(0, maxLen);
   return cleaned || fallback;
@@ -1791,22 +1802,30 @@ function enforceSummaryBudgetAndOpsec(summary, maxBytes) {
   const budget = Math.max(256, Math.min(MAX_SARIF_SUMMARY_BYTES, maxBytes)) - 1;
   let { json, bytes } = finalizeSummaryBytes(summary);
 
+  const trimArrayBinarySearch = (owner, key) => {
+    if (bytes <= budget || !owner || !Array.isArray(owner[key]) || owner[key].length === 0) return;
+    const orig = owner[key];
+    summary.truncated = true;
+    let lo = 0;
+    let hi = orig.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      owner[key] = orig.slice(0, mid);
+      if (finalizeSummaryBytes(summary).bytes <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    owner[key] = orig.slice(0, lo);
+    ({ json, bytes } = finalizeSummaryBytes(summary));
+    if (bytes > budget && lo > 0) {
+      owner[key] = [];
+      ({ json, bytes } = finalizeSummaryBytes(summary));
+    }
+  };
+
   const trimToBudget = () => {
-    while (bytes > budget && Array.isArray(summary.findings) && summary.findings.length > 0) {
-      summary.findings.pop();
-      summary.truncated = true;
-      ({ json, bytes } = finalizeSummaryBytes(summary));
-    }
-    while (bytes > budget && Array.isArray(summary.reproducers) && summary.reproducers.length > 0) {
-      summary.reproducers.pop();
-      summary.truncated = true;
-      ({ json, bytes } = finalizeSummaryBytes(summary));
-    }
-    while (bytes > budget && summary.inbox && Array.isArray(summary.inbox.ids) && summary.inbox.ids.length > 0) {
-      summary.inbox.ids.pop();
-      summary.truncated = true;
-      ({ json, bytes } = finalizeSummaryBytes(summary));
-    }
+    trimArrayBinarySearch(summary, 'findings');
+    trimArrayBinarySearch(summary, 'reproducers');
+    if (summary.inbox) trimArrayBinarySearch(summary.inbox, 'ids');
     if (bytes > budget && Array.isArray(summary.tools) && summary.tools.length > 1) {
       summary.tools = summary.tools.slice(0, 1);
       summary.truncated = true;
@@ -2145,20 +2164,7 @@ function ingestSarifToInbox(sarifPath, opts = {}) {
     findings: [],
   };
 
-  const budget = maxBytes - 1;
-  const compactAll = selectedFindings.map(compactFindingForSummary);
-  for (const item of compactAll) {
-    summary.findings.push(item);
-    const { bytes } = finalizeSummaryBytes(summary);
-    if (bytes > budget) {
-      summary.findings.pop();
-      summary.truncated = true;
-      break;
-    }
-  }
-  if (summary.findings.length < compactAll.length) {
-    summary.truncated = true;
-  }
+  summary.findings = selectedFindings.map(compactFindingForSummary);
 
   return enforceSummaryBudgetAndOpsec(summary, maxBytes);
 }

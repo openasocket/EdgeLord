@@ -269,7 +269,7 @@ function rules(level, persona = DEFAULT_PERSONA) {
   try {
     const raw = readRegularFileBoundedIfExists(SKILL, 256 * 1024, 'SKILL.md', path.join(__dirname, '..'));
     if (raw !== null) {
-      body = raw.replace(/\r\n/g, '\n').replace(/^---[\s\S]*?---\s*/, '');
+      body = raw.replace(/\r\n/g, '\n').replace(/^---[\s\S]{0,16384}?---\s*/, '');
     }
   } catch {
     body = SKILL_FALLBACK;

@@ -200,15 +200,37 @@ function applyAntigravityPluginMode(pluginDir, mode = 'skills', stopDirOrOptions
 }
 
 function stripFencedRuleBlock(content) {
-  const startEsc = escapeRegExp(AGY_RULE_START);
-  const endEsc = escapeRegExp(AGY_RULE_END);
-  const blockRe = new RegExp(`(\\n*)${startEsc}[\\s\\S]*?${endEsc}(\\n*)`, 'g');
-  const stripped = content.replace(blockRe, (match, _lead, _trail, offset, full) => {
-    const before = full.slice(0, offset);
-    const after = full.slice(offset + match.length);
-    return before.length > 0 && after.length > 0 ? '\n\n' : '';
-  });
-  const trimmedEnd = stripped.replace(/\n+$/, '');
+  const src = String(content || '');
+  let out = '';
+  let pos = 0;
+  while (pos < src.length) {
+    const startIdx = src.indexOf(AGY_RULE_START, pos);
+    if (startIdx === -1) {
+      out += src.slice(pos);
+      break;
+    }
+    const endIdx = src.indexOf(AGY_RULE_END, startIdx + AGY_RULE_START.length);
+    if (endIdx === -1) {
+      out += src.slice(pos);
+      break;
+    }
+    let leadStart = startIdx;
+    while (leadStart > pos && src.charCodeAt(leadStart - 1) === 10) {
+      leadStart -= 1;
+    }
+    let trailEnd = endIdx + AGY_RULE_END.length;
+    while (trailEnd < src.length && src.charCodeAt(trailEnd) === 10) {
+      trailEnd += 1;
+    }
+    out += src.slice(pos, leadStart);
+    const hasBefore = out.length > 0;
+    const hasAfter = trailEnd < src.length;
+    if (hasBefore && hasAfter) {
+      out += '\n\n';
+    }
+    pos = trailEnd;
+  }
+  const trimmedEnd = out.replace(/(?<!\n)\n+$/, '');
   return trimmedEnd ? `${trimmedEnd}\n` : '';
 }
 
@@ -241,8 +263,8 @@ function syncAntigravityGlobalRule(home, mode = 'skills') {
   }
 
   const base = existing.includes(AGY_RULE_START) && existing.includes(AGY_RULE_END)
-    ? stripFencedRuleBlock(existing).replace(/\n+$/, '')
-    : existing.replace(/\n+$/, '');
+    ? stripFencedRuleBlock(existing).replace(/(?<!\n)\n+$/, '')
+    : existing.replace(/(?<!\n)\n+$/, '');
   const next = base ? `${base}\n\n${AGY_RULE_BODY}\n` : `${AGY_RULE_BODY}\n`;
 
   if (existingStat && next === existing) {

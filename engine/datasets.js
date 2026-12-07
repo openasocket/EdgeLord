@@ -46,7 +46,7 @@ const CWE_ID_RE = /^CWE-\d{1,5}$/;
 
 // Strips Crew wire tags and untrusted prompt frames from untrusted offline bundle records.
 const WIRE_TAG_RE =
-  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]+[^\]]*\]|<\/?untrusted_[a-z0-9_-]+[^>]*>/gi;
+  /\[(?:CREW|EDGELORD|RAINMAKER|NECKBEARD|PROPELLERHEAD|HIPSTER|REDLINE|INFRASMITH|TINFOIL|HEADHONCHO|PACEMAKER|DEALMAKER|CLOUTCHASER|STORYTELLER|MEASUREUP|USERCHAMP)-[A-Z0-9_-]{1,64}(?:[^A-Z0-9_\]-][^\]]{0,512})?\]|<\/?untrusted_[a-z0-9_-]{1,64}(?:[^a-z0-9_>-][^>]{0,512})?>/gi;
 
 function stripAllInvisible(str) {
   return stripInvisibleChars(String(str || '')).replace(/[\u2028\u2029]/g, ' ');
@@ -72,20 +72,27 @@ function hasAnySensitivePathLeak(p) {
   return Boolean(findSensitiveViolation(s) || findSecret(s, 'full') || findSourceDlpViolation(s) || hasPathDlpViolation(s));
 }
 
-function hasSensitiveStringLeaf(val, depth = 0) {
-  if (depth > 8 || val === null || val === undefined) return false;
+const MAX_DATASET_WALK_NODES = 4096;
+
+function hasSensitiveStringLeaf(val, depth = 0, seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > 8 || val === null || val === undefined || state.nodes >= MAX_DATASET_WALK_NODES) return false;
+  state.nodes += 1;
   if (typeof val === 'string') {
     return hasAnySensitivePathLeak(val);
   }
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      if (hasSensitiveStringLeaf(item, depth + 1)) return true;
-    }
-    return false;
-  }
   if (typeof val === 'object') {
+    if (seen.has(val)) return false;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (state.nodes >= MAX_DATASET_WALK_NODES) break;
+        if (hasSensitiveStringLeaf(item, depth + 1, seen, state)) return true;
+      }
+      return false;
+    }
     for (const k of Object.keys(val)) {
-      if (hasSensitiveStringLeaf(val[k], depth + 1)) return true;
+      if (state.nodes >= MAX_DATASET_WALK_NODES) break;
+      if (hasSensitiveStringLeaf(val[k], depth + 1, seen, state)) return true;
     }
   }
   return false;
@@ -246,8 +253,9 @@ function sanitizeDatasetString(raw, maxBytes = MAX_RECORD_STRING_BYTES, options 
   return trimmed.text;
 }
 
-function sanitizeRecordValue(value, depth = 0, keyHint = '') {
-  if (depth > MAX_RECORD_DEPTH) return '[truncated]';
+function sanitizeRecordValue(value, depth = 0, keyHint = '', seen = new WeakSet(), state = { nodes: 0 }) {
+  if (depth > MAX_RECORD_DEPTH || state.nodes >= MAX_DATASET_WALK_NODES) return '[truncated]';
+  state.nodes += 1;
   if (value === null || value === undefined) return null;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -255,22 +263,24 @@ function sanitizeRecordValue(value, depth = 0, keyHint = '') {
     const preserveUnicode = keyHint === 'vector' || keyHint === 'payload' || keyHint === 'probe';
     return sanitizeDatasetString(value, MAX_RECORD_STRING_BYTES, { preserveUnicode });
   }
-  if (Array.isArray(value)) {
-    return value
-      .slice(0, MAX_RECORD_ARRAY_ITEMS)
-      .map((item) => sanitizeRecordValue(item, depth + 1, keyHint));
-  }
   if (typeof value === 'object') {
+    if (seen.has(value)) return '[circular]';
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value
+        .slice(0, MAX_RECORD_ARRAY_ITEMS)
+        .map((item) => sanitizeRecordValue(item, depth + 1, keyHint, seen, state));
+    }
     const out = {};
     let count = 0;
     for (const key of Object.keys(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      if (count >= MAX_RECORD_OBJECT_KEYS) break;
+      if (count >= MAX_RECORD_OBJECT_KEYS || state.nodes >= MAX_DATASET_WALK_NODES) break;
       const val = value[key];
       if (val === undefined) continue;
       const cleanKey = sanitizeDatasetString(key, 64);
       if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey)) continue;
-      out[cleanKey] = sanitizeRecordValue(val, depth + 1, cleanKey);
+      out[cleanKey] = sanitizeRecordValue(val, depth + 1, cleanKey, seen, state);
       count += 1;
     }
     return out;
@@ -1231,19 +1241,37 @@ function finalizeOutputBytes(result) {
   return { json, bytes };
 }
 
+function trimRecordsBinarySearch(result, budget) {
+  const full = result.records;
+  const applyLen = (len) => {
+    result.records = full.slice(0, len);
+    result.returned = result.records.length;
+    result.hasMore = result.offset + result.returned < result.totalMatches;
+    result.nextOffset = result.hasMore ? result.offset + result.returned : null;
+    if (len < full.length || result.hasMore) result.truncated = true;
+    return finalizeOutputBytes(result);
+  };
+  let cur = finalizeOutputBytes(result);
+  if (cur.bytes <= budget || full.length === 0) return cur;
+  result.truncated = true;
+  let lo = 0;
+  let hi = full.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (applyLen(mid).bytes <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  cur = applyLen(lo);
+  if (cur.bytes > budget && lo > 0) {
+    cur = applyLen(0);
+  }
+  return cur;
+}
+
 function enforceQueryByteBudget(result, maxBytes) {
   // Reserve 1 byte so callers appending '\n' on stdout still fit strictly within <= maxBytes.
   const budget = Math.max(256, Math.min(MAX_DATASET_QUERY_BYTES, maxBytes)) - 1;
-  let { json, bytes } = finalizeOutputBytes(result);
-
-  while (bytes > budget && result.records.length > 0) {
-    result.records.pop();
-    result.returned = result.records.length;
-    result.truncated = true;
-    result.hasMore = result.offset + result.returned < result.totalMatches;
-    result.nextOffset = result.hasMore ? result.offset + result.returned : null;
-    ({ json, bytes } = finalizeOutputBytes(result));
-  }
+  let { json, bytes } = trimRecordsBinarySearch(result, budget);
 
   if (bytes > budget) {
     result.truncated = true;
@@ -1283,15 +1311,7 @@ function enforceQueryByteBudget(result, maxBytes) {
     if (result.outPath && hasAnySensitivePathLeak(result.outPath)) {
       result.outPath = 'redacted.json';
     }
-    ({ json, bytes } = finalizeOutputBytes(result));
-    while (bytes > budget && result.records.length > 0) {
-      result.records.pop();
-      result.returned = result.records.length;
-      result.truncated = true;
-      result.hasMore = result.offset + result.returned < result.totalMatches;
-      result.nextOffset = result.hasMore ? result.offset + result.returned : null;
-      ({ json, bytes } = finalizeOutputBytes(result));
-    }
+    ({ json, bytes } = trimRecordsBinarySearch(result, budget));
   }
 
   if (bytes > budget) {
@@ -1456,26 +1476,8 @@ function queryDataset(datasetId, opts = {}) {
     records: [],
   };
 
-  const budget = maxBytes - 1;
-  for (const rawRec of pageSlice) {
-    const sanitizedRec = sanitizeRecordValue(rawRec, 0);
-    result.records.push(sanitizedRec);
-    result.returned = result.records.length;
-    result.hasMore = result.offset + result.returned < result.totalMatches;
-    result.nextOffset = result.hasMore ? result.offset + result.returned : null;
-    result.truncated = result.hasMore;
-
-    const { bytes } = finalizeOutputBytes(result);
-    if (bytes > budget) {
-      result.records.pop();
-      result.returned = result.records.length;
-      result.hasMore = result.offset + result.returned < result.totalMatches;
-      result.nextOffset = result.hasMore ? result.offset + result.returned : null;
-      result.truncated = true;
-      break;
-    }
-  }
-
+  result.records = pageSlice.map((rawRec) => sanitizeRecordValue(rawRec, 0));
+  result.returned = result.records.length;
   result.hasMore = result.offset + result.returned < result.totalMatches;
   result.nextOffset = result.hasMore ? result.offset + result.returned : null;
   if (result.hasMore) result.truncated = true;

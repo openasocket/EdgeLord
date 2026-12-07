@@ -47,7 +47,7 @@ function loadBundledSkills() {
           name: ent.name,
           description: `EdgeLord skill (${ent.name})`,
           path: skillPath,
-          content: raw.replace(/^---[\s\S]*?---\s*/, '').trim(),
+          content: raw.replace(/^---[\s\S]{0,16384}?---\s*/, '').trim(),
         };
       });
   } catch {
