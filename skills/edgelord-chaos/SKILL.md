@@ -27,6 +27,13 @@ Execute against real code inside the thread's isolated worktree (`CREW_PORT_BASE
 4. **Load-Envelope Spike (2x–10x Named Load):**
    - Feed payload sizes or item counts exceeding `.neckbeard.json` `load` (e.g., 5MB stdin stream, 10,000 JSONL lines, unbounded list growth). Verify hard caps truncate or reject cleanly within latency bounds.
 
+## Local Engine CLI (`<= 8 KiB` JSON)
+
+- Concurrent TOCTOU race & retry storm: `node engine/cli.js race [--target <module.js>] [--concurrency 12] [--retries 3] --json`
+- Crash recovery & 3x replay chaos: `node engine/cli.js crash-sim [--target <module.js>] --json`
+- Loopback network faults & load spikes: `node engine/cli.js toxiproxy --toxic latency --dry-run --json` and `node engine/cli.js load --tool k6 --url http://127.0.0.1:<port>/health --dry-run --json`
+- Optional tool check/setup (zero `curl|sh`): `node scripts/install-tools.js --tools toxiproxy,k6,vegeta --dry-run --json`
+
 ## Verdict & Handoff
 
 - Record the campaign in `.edgelord.json`. If state corrupts, deadlocks, crashes, or blows past the load envelope, log a `FAULT` and append a `redteam-fault` item (with surviving reproducer, `<4096B`, LF-only) to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).

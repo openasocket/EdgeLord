@@ -41,5 +41,35 @@
     "flag": "--harness",
     "format": "csv",
     "harnesses": ["claude", "codex", "copilot", "grok", "antigravity", "gemini", "pi", "opencode", "cursor"]
+  },
+  "tooling": {
+    "schemaVersion": 1,
+    "cli": "engine/cli.js",
+    "bin": "edgelord-chaos",
+    "toolInstaller": "scripts/install-tools.js",
+    "maxOutputBytes": 8192,
+    "enclaveSafe": true,
+    "subcommands": [
+      "fuzz",
+      "race",
+      "crash-sim",
+      "openapi",
+      "toxiproxy",
+      "load",
+      "datasets",
+      "sarif-intake",
+      "audit-diff"
+    ],
+    "optionalTools": [
+      "schemathesis",
+      "toxiproxy",
+      "k6",
+      "vegeta",
+      "cargo-fuzz"
+    ],
+    "datasets": [
+      "adversarial-seclists-blns",
+      "cisa-kev-epss"
+    ]
   }
 }

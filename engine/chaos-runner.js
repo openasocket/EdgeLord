@@ -1638,6 +1638,78 @@ function defaultHostileSelfCheckValidator(vector, ctx) {
   return { blocked: true, reason: 'fail-closed default' };
 }
 
+/**
+ * Deterministically parses libFuzzer / `cargo-fuzz` stdout & stderr into bounded,
+ * OPSEC-sanitized metrics and crash metadata (basename-only artifact names, zero host paths).
+ *
+ * @param {string} [stdout]
+ * @param {string} [stderr]
+ */
+function parseCargoFuzzOutput(stdout = '', stderr = '') {
+  const combined = `${String(stdout || '')}\n${String(stderr || '')}`;
+
+  const doneMatch = combined.match(/\bDone\s+(\d+)\s+runs?\s+in\s+(\d+)\s+second/i);
+  const doneLineMatches = [...combined.matchAll(/^#(\d+)\s+(?:DONE|REDUCE|PULSE|NEW)\b(.*)$/gm)];
+  const lastStatLine = doneLineMatches.length > 0 ? doneLineMatches[doneLineMatches.length - 1] : null;
+
+  let executedRuns = doneMatch ? Number(doneMatch[1]) : null;
+  if (executedRuns === null && lastStatLine) {
+    executedRuns = Number(lastStatLine[1]);
+  }
+  const durationSec = doneMatch ? Number(doneMatch[2]) : null;
+
+  const statSource = lastStatLine ? lastStatLine[2] : combined;
+  const covMatch = statSource.match(/\bcov:\s*(\d+)/);
+  const ftMatch = statSource.match(/\bft:\s*(\d+)/);
+  const corpMatch = statSource.match(/\bcorp:\s*(\d+)/);
+  const execMatch = statSource.match(/\bexec\/s:\s*(\d+)/);
+  const seedMatch = combined.match(/\bSeed:\s*(\d+)/);
+
+  const artifactMatch = combined.match(/Test unit written to\s+([^\r\n]+)/i);
+  let crashArtifact = null;
+  if (artifactMatch && artifactMatch[1]) {
+    const rawArt = artifactMatch[1].trim().replace(/^['"]|['"]$/g, '');
+    const base = path.basename(rawArt).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
+    if (base && !findSensitiveViolation(base)) {
+      crashArtifact = base;
+    }
+  }
+
+  let crashType = null;
+  const sanitizerMatch = combined.match(/SUMMARY:\s*([^\r\n]{1,140})/);
+  const asanMatch = combined.match(/ERROR:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|MemorySanitizer|ThreadSanitizer|libFuzzer):\s*([^\r\n]{1,120})/i);
+  const panicMatch = combined.match(/thread\s+'[^']+'\s+panicked\s+at\s+([^\r\n]{1,120})/i);
+  if (asanMatch) {
+    crashType = deepSanitizeString(asanMatch[0], 120);
+  } else if (sanitizerMatch) {
+    crashType = deepSanitizeString(sanitizerMatch[1], 120);
+  } else if (panicMatch) {
+    crashType = deepSanitizeString(`rust-panic: ${panicMatch[1]}`, 120);
+  }
+
+  let reproducerBase64 = null;
+  const b64Match = combined.match(/^\s*Base64:\s*([A-Za-z0-9+/=]{1,256})\s*$/m);
+  if (b64Match && b64Match[1] && !findSensitiveViolation(b64Match[1])) {
+    reproducerBase64 = b64Match[1].slice(0, 160);
+  }
+
+  const crashed = Boolean(crashType || crashArtifact);
+
+  return {
+    executedRuns: Number.isSafeInteger(executedRuns) ? executedRuns : null,
+    durationSec: Number.isSafeInteger(durationSec) ? durationSec : null,
+    coverage: covMatch ? Number(covMatch[1]) : null,
+    features: ftMatch ? Number(ftMatch[1]) : null,
+    corpusUnits: corpMatch ? Number(corpMatch[1]) : null,
+    execPerSec: execMatch ? Number(execMatch[1]) : null,
+    parsedSeed: seedMatch ? Number(seedMatch[1]) >>> 0 : null,
+    crashed,
+    crashType,
+    crashArtifact,
+    reproducerBase64,
+  };
+}
+
 function runCargoFuzzAdapter(options = {}) {
   const target = String(options.cargoFuzzTarget || options.target || '').trim();
   const cwd = path.resolve(options.cargoFuzzDir || options.cwd || process.cwd());
@@ -1705,16 +1777,23 @@ function runCargoFuzzAdapter(options = {}) {
     maxBuffer: 4 * 1024 * 1024,
   });
 
+  const stdoutStr = String(execRes.stdout || '');
+  const stderrStr = String(execRes.stderr || '');
+  const parsed = parseCargoFuzzOutput(stdoutStr, stderrStr);
+  const timedOut = Boolean(execRes.error && execRes.error.code === 'ETIMEDOUT');
+  const failed = execRes.status !== 0 || Boolean(execRes.error) || parsed.crashed || timedOut;
+
   return {
-    status: execRes.status === 0 && !execRes.error ? 'BULLETPROOF' : 'FAULT',
+    status: failed ? 'FAULT' : 'BULLETPROOF',
     tool: 'cargo-fuzz',
     target,
     runs,
     seed,
     exitCode: execRes.status,
-    timedOut: Boolean(execRes.error && execRes.error.code === 'ETIMEDOUT'),
-    stdout: String(execRes.stdout || ''),
-    stderr: String(execRes.stderr || ''),
+    timedOut,
+    parsed,
+    stdout: stdoutStr,
+    stderr: stderrStr,
   };
 }
 
@@ -2264,12 +2343,18 @@ function compactSummary(report = {}, options = {}) {
     };
   }
   if (src.cargoFuzz && typeof src.cargoFuzz === 'object') {
+    const cfParsed = src.cargoFuzz.parsed && typeof src.cargoFuzz.parsed === 'object' ? src.cargoFuzz.parsed : null;
     summary.cargoFuzz = {
       status: deepSanitizeString(String(src.cargoFuzz.status || 'unknown'), 32),
       tool: 'cargo-fuzz',
       ...(src.cargoFuzz.installHint ? { installHint: deepSanitizeString(String(src.cargoFuzz.installHint), 120) } : {}),
       ...(src.cargoFuzz.reason ? { reason: deepSanitizeString(String(src.cargoFuzz.reason), 160) } : {}),
       ...(src.cargoFuzz.exitCode !== undefined ? { exitCode: src.cargoFuzz.exitCode } : {}),
+      ...(src.cargoFuzz.timedOut ? { timedOut: true } : {}),
+      ...(cfParsed && cfParsed.executedRuns !== null ? { executedRuns: cfParsed.executedRuns } : {}),
+      ...(cfParsed && cfParsed.crashed ? { crashed: true } : {}),
+      ...(cfParsed && cfParsed.crashType ? { crashType: deepSanitizeString(cfParsed.crashType, 120) } : {}),
+      ...(cfParsed && cfParsed.crashArtifact ? { crashArtifact: deepSanitizeString(cfParsed.crashArtifact, 96) } : {}),
     };
   }
 
@@ -2356,6 +2441,7 @@ module.exports = {
   runRaceStorm,
   runCrashRecoveryChaos,
   runPayloadFuzz,
+  parseCargoFuzzOutput,
   runCargoFuzzAdapter,
   compactSummary,
 };

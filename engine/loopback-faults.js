@@ -9,6 +9,8 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -308,6 +310,125 @@ function assertLoopbackTarget(urlOrHost, options = {}) {
     origin: null,
     url: null,
   };
+}
+
+/**
+ * Probes a live loopback HTTP(S) target WITHOUT following redirects and fails closed
+ * if a 3xx Location header attempts to escape loopback (e.g., cloud metadata 169.254.169.254
+ * or any external/non-http(s) origin).
+ *
+ * @param {string} targetUrl
+ * @param {{ method?: string, timeoutMs?: number, allowUnreachable?: boolean }} [options]
+ */
+function verifyLoopbackNoExternalRedirect(targetUrl, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const target = assertLoopbackTarget(targetUrl, { label: 'targetUrl', requireUrl: true });
+  const parsed = new URL(target.url);
+  const method = String(opts.method || 'GET').trim().toUpperCase();
+  if (!ALLOWED_HTTP_METHODS.has(method)) {
+    throw new Error(`Unsupported HTTP method "${method}"`);
+  }
+  const timeoutMs = Math.max(200, Math.min(10000, Math.floor(Number(opts.timeoutMs) || 2500)));
+  const allowUnreachable = opts.allowUnreachable === true;
+  const transport = parsed.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishOk = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        hostname: target.hostname,
+        port: target.effectivePort,
+        path: `${parsed.pathname || '/'}${parsed.search || ''}`,
+        method,
+        timeout: timeoutMs,
+        headers: {
+          'user-agent': 'edgelord-loopback-preflight/1',
+          connection: 'close',
+        },
+      },
+      (res) => {
+        const statusCode = Number(res.statusCode) || 0;
+        const rawLocation = res.headers && typeof res.headers.location === 'string'
+          ? res.headers.location.trim()
+          : '';
+        // Immediately drain/destroy without following any redirect.
+        res.resume();
+        res.destroy();
+
+        if (statusCode >= 300 && statusCode < 400 && rawLocation) {
+          let resolvedLocation;
+          try {
+            resolvedLocation = new URL(rawLocation, target.url).toString();
+          } catch {
+            finishErr(new Error(`Refusing malformed redirect Location from loopback target (HTTP ${statusCode})`));
+            return;
+          }
+          try {
+            const locTarget = assertLoopbackTarget(resolvedLocation, {
+              label: 'redirect Location',
+              requireUrl: true,
+            });
+            finishOk({
+              ok: true,
+              reachable: true,
+              redirected: true,
+              statusCode,
+              location: locTarget.origin,
+            });
+            return;
+          } catch (err) {
+            finishErr(
+              new Error(
+                `Refusing off-loopback redirect (HTTP ${statusCode}) to non-loopback Location: ${err && err.message ? err.message : String(err)}`
+              )
+            );
+            return;
+          }
+        }
+
+        finishOk({
+          ok: true,
+          reachable: true,
+          redirected: false,
+          statusCode,
+          location: null,
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error(`Loopback preflight timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    });
+
+    req.on('error', (err) => {
+      const code = err && err.code ? String(err.code) : null;
+      if (allowUnreachable) {
+        finishOk({
+          ok: true,
+          reachable: false,
+          redirected: false,
+          statusCode: null,
+          location: null,
+          errorCode: code,
+        });
+        return;
+      }
+      finishErr(err);
+    });
+
+    req.end();
+  });
 }
 
 function validateSafeIdentifier(value, label) {
@@ -834,6 +955,13 @@ async function runSchemathesisFuzz(options = {}) {
     );
   }
 
+  // Preflight loopback target to refuse 3xx redirects escaping loopback (e.g., 169.254.169.254).
+  await verifyLoopbackNoExternalRedirect(target.url, {
+    method: 'GET',
+    timeoutMs: Math.min(timeoutMs, 2500),
+    allowUnreachable: true,
+  });
+
   if (logOpts.writeRawLog) {
     // Ensure report directory exists safely without traversing symlinks BEFORE creating sandboxDir.
     assertNoAncestorSymlinks(reportDir, 'schemathesis reportDir');
@@ -1196,6 +1324,12 @@ async function runToxiproxyFault(options = {}) {
     );
   }
 
+  await verifyLoopbackNoExternalRedirect(adminTarget.url, {
+    method: 'GET',
+    timeoutMs: Math.min(timeoutMs, 2500),
+    allowUnreachable: true,
+  });
+
   const trace = [];
   const minimalReproducers = [];
   let proxyCreatedByUs = false;
@@ -1211,7 +1345,7 @@ async function runToxiproxyFault(options = {}) {
 
   try {
     const createRes = await runShellFree('toxiproxy-cli', createProxyArgs, { cwd, env: opts.env, timeoutMs });
-    trace.push({ step: 'createProxy', exitCode: createRes.exitCode, elapsedMs: createRes.elapsedMs, stderr: createRes.stderr, stdout: createRes.stdout });
+    trace.push({ step: 'createProxy', exitCode: createRes.exitCode, timedOut: createRes.timedOut, elapsedMs: createRes.elapsedMs, stderr: createRes.stderr, stdout: createRes.stdout });
     if (createRes.exitCode === 0 && !createRes.error) {
       proxyCreatedByUs = true;
     } else if (!/already exists/i.test(`${createRes.stdout}\n${createRes.stderr}`)) {
@@ -1225,7 +1359,7 @@ async function runToxiproxyFault(options = {}) {
 
     if (faults === 0) {
       const addRes = await runShellFree('toxiproxy-cli', addToxicArgs, { cwd, env: opts.env, timeoutMs });
-      trace.push({ step: 'addToxic', exitCode: addRes.exitCode, elapsedMs: addRes.elapsedMs, stderr: addRes.stderr, stdout: addRes.stdout });
+      trace.push({ step: 'addToxic', exitCode: addRes.exitCode, timedOut: addRes.timedOut, elapsedMs: addRes.elapsedMs, stderr: addRes.stderr, stdout: addRes.stdout });
       if (addRes.exitCode === 0 && !addRes.error) {
         toxicAdded = true;
       } else {
@@ -1299,6 +1433,7 @@ async function runToxiproxyFault(options = {}) {
     });
   }
 
+  const anyTimedOut = trace.some((t) => Boolean(t.timedOut));
   const vectorsFired = Math.max(1, faults);
   const status = faults > 0 ? 'FAULT' : 'BULLETPROOF';
   const rawReport = {
@@ -1312,6 +1447,7 @@ async function runToxiproxyFault(options = {}) {
     faults,
     blockedByShield: Math.max(0, vectorsFired - faults),
     minimalReproducers,
+    timedOut: anyTimedOut,
     toxic: {
       proxyName,
       toxicType,
@@ -1330,6 +1466,7 @@ async function runToxiproxyFault(options = {}) {
     {
       toolAvailable: true,
       ...(probe.version ? { toolVersion: probe.version } : {}),
+      timedOut: anyTimedOut,
       cleanup,
     },
     { ...logOpts, maxBytes: opts.maxBytes }
@@ -1543,6 +1680,13 @@ async function runLocalLoadSpike(options = {}) {
     );
   }
 
+  // Preflight loopback target to refuse 3xx redirects escaping loopback (e.g., 169.254.169.254).
+  await verifyLoopbackNoExternalRedirect(target.url, {
+    method,
+    timeoutMs: Math.min(timeoutMs, 2500),
+    allowUnreachable: true,
+  });
+
   const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edgelord-load-'));
   try {
     let execRes;
@@ -1700,6 +1844,7 @@ module.exports = {
   TOXIPROXY_PROFILES,
   INSTALL_HINTS,
   assertLoopbackTarget,
+  verifyLoopbackNoExternalRedirect,
   runSchemathesisFuzz,
   runToxiproxyFault,
   runLocalLoadSpike,

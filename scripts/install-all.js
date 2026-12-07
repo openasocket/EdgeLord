@@ -222,10 +222,11 @@ function registerPersonaPresence(opts = {}) {
   const dryRun = Boolean(opts.dryRun);
   const rootDir = opts.rootDir || ROOT;
   const manifest = readAndValidatePersonaManifest(rootDir);
-  // Strip installerTargets before writing the drop-in descriptor so Rust
+  // Strip installerTargets and tooling before writing the drop-in descriptor so Rust
   // #[serde(deny_unknown_fields)] in registry_discovery.rs accepts it cleanly.
   const descriptor = { ...manifest };
   delete descriptor.installerTargets;
+  delete descriptor.tooling;
   const crewDir = resolveCrewConfigDir(env);
   const registryDir = path.join(crewDir, 'registry');
   const personasDir = path.join(registryDir, 'personas');

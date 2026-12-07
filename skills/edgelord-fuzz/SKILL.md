@@ -27,6 +27,13 @@ Execute the real target functions inside the thread's isolated worktree (`CREW_P
 4. **SQL Injection (`SQL_INJECTION_VECTORS`, `sql` category):**
    - `' OR '1'='1' --`, `'; DROP TABLE users; --`, `" UNION SELECT null, secret FROM credentials --`, and `1; WAITFOR DELAY '0:0:5'--`.
 
+## Local Engine CLI (`<= 8 KiB` JSON)
+
+- Seeded payload fuzzing & ddmin shrinking: `node engine/cli.js fuzz [--target <module.js>] [--category <all|csv>] [--dataset-slice <slice>] [--seed <uint32>] --json`
+- Loopback OpenAPI fuzzing: `node engine/cli.js openapi --schema <path> --base-url http://127.0.0.1:<port> --dry-run --json`
+- Offline dataset status/query (`--enclave` safe): `node engine/cli.js datasets <status|query> [--slice <slice>] --json`
+- Optional tool check/setup (zero `curl|sh`): `node scripts/install-tools.js --tools schemathesis,cargo-fuzz --dry-run --json`
+
 ## Verdict & Handoff
 
 - For every surviving fault, failure point, or vulnerability (`FAULT`), write a deterministic unit test reproducer, log the campaign in `.edgelord.json`, and append a `redteam-fault` record (with surviving reproducer, `<4096B`, LF-only) to `.rainmaker-inbox.jsonl` for **RainMaker** (`Value Val`).

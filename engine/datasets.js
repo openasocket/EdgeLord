@@ -1660,6 +1660,26 @@ function loadAdversarialReferenceIndex(opts = {}) {
   };
 }
 
+function synthesizeConfusableVector(rawCodepoints) {
+  if (typeof rawCodepoints !== 'string' || !rawCodepoints.trim()) return null;
+  const tokens = rawCodepoints.trim().split(/\s+/).slice(0, 16);
+  const codePoints = [];
+  for (const tok of tokens) {
+    if (!/^[0-9A-Fa-f]{2,6}$/.test(tok)) return null;
+    const cp = Number.parseInt(tok, 16);
+    if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return null;
+    }
+    codePoints.push(cp);
+  }
+  if (codePoints.length === 0) return null;
+  try {
+    return String.fromCodePoint(...codePoints);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Extracts bounded fuzz vector strings from an `adversarial-seclists-blns` slice
  * (with automatic built-in fallback when unsynced) for engine/chaos-runner.js runPayloadFuzz.
@@ -1692,9 +1712,11 @@ function getFuzzVectorsForSlice(slice = 'all', opts = {}) {
           ? item.record.payload
           : typeof item.record.probe === 'string'
             ? item.record.probe
-            : typeof item.record.description === 'string'
-              ? item.record.description
-              : null;
+            : typeof item.record.sourceCodepoints === 'string'
+              ? synthesizeConfusableVector(item.record.sourceCodepoints)
+              : typeof item.record.description === 'string'
+                ? item.record.description
+                : null;
     if (!candidate || seen.has(candidate)) continue;
     seen.add(candidate);
     vectors.push(candidate);
