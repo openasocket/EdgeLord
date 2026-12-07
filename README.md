@@ -33,10 +33,10 @@
   <sub>Adversarial Red-Team, Hostile Fuzzing, Concurrency Chaos &amp; Boundary-Escape Breaker in the <a href="./CREW_PROTOCOL.md">13-Persona Crew Universe</a> (Build squad: <code>RainMaker</code> · <code>PropellerHead</code> · <code>NeckBeard</code> · <code>Hipster</code> · <code>EdgeLord</code>).</sub>
 </p>
 
-| Switchable Persona | Character Portrait | Compact README Badge | Real-World Stress & Edge-Case Seal |
+| Switchable Persona | Character Portrait | Compact README Badge | 3-Gate Verification Seal |
 | :--- | :---: | :---: | :---: |
-| **`Ruckus Ronica`** (`Veronica`)<br>Default persona (`"persona": "ronica"`)<br>Activate: `/edgelord persona ronica` or `/ruckus ronica` | <img src="assets/ronica-hero.png" width="150" alt="Ruckus Ronica"> | <img src="assets/ronica-badge.png" width="320" alt="Ruckus Ronica Badge"> | <img src="assets/ronica-seal.png" width="260" alt="Ruckus Ronica Seal"> |
-| **`Ruckus Ron`** (`Ronald`)<br>Switchable persona (`"persona": "ron"`)<br>Activate: `/edgelord persona ron` or `/ruckus ron` | <img src="assets/ron-hero.png" width="150" alt="Ruckus Ron"> | <img src="assets/ron-badge.png" width="320" alt="Ruckus Ron Badge"> | <img src="assets/ron-seal.png" width="260" alt="Ruckus Ron Seal"> |
+| **`Ruckus Ronica`** (`Veronica`)<br>Default persona (`"persona": "ronica"`)<br>Activate: `/edgelord persona ronica` or `/ruckus ronica` | <img src="assets/ronica-hero.png" width="150" alt="Ruckus Ronica"> | <img src="assets/ronica-badge.png" width="320" alt="Ruckus Ronica Badge"> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-ronica-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-ronica-light.png"><img src="assets/seal-ronica.png" width="160" alt="EdgeLord Ruckus Ronica 3-Gate Verification Seal"></picture> |
+| **`Ruckus Ron`** (`Ronald`)<br>Switchable persona (`"persona": "ron"`)<br>Activate: `/edgelord persona ron` or `/ruckus ron` | <img src="assets/ron-hero.png" width="150" alt="Ruckus Ron"> | <img src="assets/ron-badge.png" width="320" alt="Ruckus Ron Badge"> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-ron-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-ron-light.png"><img src="assets/seal-ron.png" width="160" alt="EdgeLord Ruckus Ron 3-Gate Verification Seal"></picture> |
 
 ---
 
@@ -373,24 +373,37 @@ GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs o
 | **Dual Hero Showcase** | `assets/duo-hero.png` | *(none)* | `1200×680` PNG |
 | **Character Portraits** | `assets/hero-character.png`, `assets/ronica-hero.png`, `assets/ron-hero.png` | *(none)* | `677×845` PNG |
 | **Compact Pill Badges** | `assets/badge.png`, `assets/ronica-badge.png`, `assets/ron-badge.png`<br>`assets/badge.svg`, `assets/ronica-badge.svg`, `assets/ron-badge.svg` | *(none)* | `912×56` PNG (**2× Retina** of `456×28` SVG) |
-| **Stress-Tested Seals** | `assets/seal.png`, `assets/ronica-seal.png`, `assets/ron-seal.png`<br>`assets/seal.svg`, `assets/ronica-seal.svg`, `assets/ron-seal.svg` | *(none)* | `660×316` PNG (**HiDPI ~1.74×** of `380×182` SVG, `viewBox="0 0 660 316"`) |
+| **3-Gate Verification Seals** *(dark-identity default)* | **Dark / Default:** `assets/seal.{png,svg}`, `assets/seal-dark.{png,svg}`<br>`assets/seal-ronica.{png,svg}`, `assets/seal-ronica-dark.{png,svg}`<br>`assets/seal-ron.{png,svg}`, `assets/seal-ron-dark.{png,svg}`<br>Legacy dark aliases: `assets/ronica-seal.png`, `assets/ronica-seal.svg`, `assets/ron-seal.png`, `assets/ron-seal.svg` | **Light variants:** `assets/seal-light.{png,svg}`<br>`assets/seal-ronica-light.{png,svg}`<br>`assets/seal-ron-light.{png,svg}` | `512×512` PNG (2× supersampled 36-tooth serrated tax-stamp medallion, transparent outer canvas) & `512×512` SVG (`viewBox="0 0 512 512"`, exact PNG/SVG parity) |
 | **App & Web Icons** | `assets/apple-touch-icon.png` (+ `ron-`, `ronica-`)<br>`assets/icon-16.png` .. `assets/icon-512.png`<br>`assets/favicon.ico` (+ `ron-`, `ronica-`)<br>`assets/edgelord.icns` | *(none)* | `180×180` PNG<br>`16×16`, `32×32`, `64×64`, `128×128`, `256×256`, `512×512` PNG<br>Multi-res 16/32/48 ICO<br>Native macOS `.icns` bundle |
 
 **Rebuild & Switch Top-Level Persona Assets:**
 
 ```bash
-python3 scripts/build-assets.py --persona ron|ronica
+python3 scripts/build-assets.py --persona ron|ronica [--seals-only]
 # Updates top-level defaults: logo.png, logo-dark.png, hero-character.png, favicon.ico,
-# apple-touch-icon.png, badge.png, badge.svg, seal.png, seal.svg, icon-16..512.png,
-# and edgelord.icns (on macOS). Requires Pillow (`pip install Pillow` or `uv run --with pillow`).
+# apple-touch-icon.png, badge.png, badge.svg, seal.{png,svg}, seal-{dark,light}.{png,svg},
+# seal-{ronica,ron}{,-dark,-light}.{png,svg}, legacy {ronica,ron}-seal.{png,svg},
+# icon-16..512.png, and edgelord.icns (on macOS). Requires Pillow (`pip install Pillow` or `uv run --with pillow`).
 ```
 
-### EdgeLord Badge & Real-World Stress Seal (Honor Code)
+### EdgeLord Badge & 3-Gate Verification Seal (Honor Code)
 
 <p align="center">
-  <a href="https://github.com/openasocket/EdgeLord"><img src="assets/ronica-seal.png" width="340" alt="Stress-Tested & Hardened with EdgeLord (Ruckus Ronica)"></a>
-  &nbsp;&nbsp;
-  <a href="https://github.com/openasocket/EdgeLord"><img src="assets/ron-seal.png" width="340" alt="Stress-Tested & Hardened with EdgeLord (Ruckus Ron)"></a>
+  <a href="https://github.com/openasocket/EdgeLord">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/seal-ronica-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/seal-ronica-light.png">
+      <img src="assets/seal-ronica.png" width="210" alt="EdgeLord (Ruckus Ronica) — 3-Gate Verified">
+    </picture>
+  </a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://github.com/openasocket/EdgeLord">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/seal-ron-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/seal-ron-light.png">
+      <img src="assets/seal-ron.png" width="210" alt="EdgeLord (Ruckus Ron) — 3-Gate Verified">
+    </picture>
+  </a>
 </p>
 
 > [!IMPORTANT]
@@ -401,9 +414,14 @@ python3 scripts/build-assets.py --persona ron|ronica
 [![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/badge.png)](https://github.com/openasocket/EdgeLord)
 [![EdgeLord Stress-Tested: Bad Inputs Blocked · Rush-Hour Ready · Tested for Real](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ron-badge.png)](https://github.com/openasocket/EdgeLord)
 
-<!-- Real-World Stress Seal (Ruckus Ronica / Ruckus Ron) -->
-[![Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ronica-seal.png)](https://github.com/openasocket/EdgeLord)
-[![Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked](https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/ron-seal.png)](https://github.com/openasocket/EdgeLord)
+<!-- Adaptive Dark/Light 512x512 Verification Seal (Ruckus Ronica default; swap seal-ron-* for Ruckus Ron) -->
+<a href="https://github.com/openasocket/EdgeLord">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/seal-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/seal-light.png">
+    <img src="https://raw.githubusercontent.com/openasocket/EdgeLord/main/assets/seal.png" width="210" alt="EdgeLord — 3-Gate Verified">
+  </picture>
+</a>
 ```
 
 ---
@@ -415,5 +433,11 @@ python3 scripts/build-assets.py --persona ron|ronica
 - **Documentation & Contracts:** [`INSTALL.md`](./INSTALL.md) · [`AGENTS.md`](./AGENTS.md) · [`SPEC.md`](./SPEC.md) · [`CREW_PROTOCOL.md`](./CREW_PROTOCOL.md) · [`crew-persona.json`](./crew-persona.json)
 
 <p align="center">
-  <a href="https://github.com/openasocket/EdgeLord"><img src="assets/seal.png" width="380" alt="Stress-Tested & Hardened with EdgeLord — Real-World Stress & Edge-Case Checked"></a>
+  <a href="https://github.com/openasocket/EdgeLord">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/seal-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/seal-light.png">
+      <img src="assets/seal.png" width="220" alt="EdgeLord — 3-Gate Verified">
+    </picture>
+  </a>
 </p>

@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -269,4 +270,151 @@ test('build-assets.py XML helpers and warning paths behave correctly under hosti
     `Python helper tests failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`
   );
   assert.match(res.stdout, /ALL_PYTHON_HELPER_ASSERTIONS_PASSED/);
+});
+
+function parsePngMetaAndCorners(buf, label) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.ok(buf.length > 33 && buf.subarray(0, 8).equals(sig), `${label}: invalid PNG signature`);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idats = [];
+  while (offset + 12 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + len;
+  }
+  assert.strictEqual(width, 512, `${label}: expected width 512, got ${width}`);
+  assert.strictEqual(height, 512, `${label}: expected height 512, got ${height}`);
+  assert.strictEqual(bitDepth, 8, `${label}: expected 8-bit PNG`);
+  assert.strictEqual(colorType, 6, `${label}: expected RGBA (colorType 6), got ${colorType}`);
+
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const bpp = 4;
+  const stride = width * bpp;
+  assert.strictEqual(raw.length, (stride + 1) * height, `${label}: unexpected inflated RGBA length`);
+
+  const pixels = Buffer.alloc(stride * height);
+  function paeth(a, b, c) {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+  }
+
+  for (let y = 0; y < height; y++) {
+    const rowIn = y * (stride + 1);
+    const filter = raw[rowIn];
+    const rowOut = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const filt = raw[rowIn + 1 + x];
+      const a = x >= bpp ? pixels[rowOut + x - bpp] : 0;
+      const b = y > 0 ? pixels[rowOut - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[rowOut - stride + x - bpp] : 0;
+      let recon = filt;
+      if (filter === 1) recon = (filt + a) & 0xff;
+      else if (filter === 2) recon = (filt + b) & 0xff;
+      else if (filter === 3) recon = (filt + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) recon = (filt + paeth(a, b, c)) & 0xff;
+      pixels[rowOut + x] = recon;
+    }
+  }
+
+  const pixelAt = (px, py) => {
+    const idx = (py * width + px) * 4;
+    return [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]];
+  };
+
+  return { width, height, pixelAt };
+}
+
+test('canonical 512x512 serrated verification seals enforce dark-identity polarity, transparent outer canvas, and exact PNG/SVG parity', () => {
+  const sealBases = [
+    'seal',
+    'seal-dark',
+    'seal-light',
+    'seal-ronica',
+    'seal-ronica-dark',
+    'seal-ronica-light',
+    'seal-ron',
+    'seal-ron-dark',
+    'seal-ron-light',
+    'ronica-seal',
+    'ron-seal',
+  ];
+
+  const pngBytes = new Map();
+  const svgTexts = new Map();
+
+  for (const base of sealBases) {
+    const pngPath = path.join(ASSETS_DIR, `${base}.png`);
+    const svgPath = path.join(ASSETS_DIR, `${base}.svg`);
+    assert.strictEqual(fs.existsSync(pngPath), true, `missing assets/${base}.png`);
+    assert.strictEqual(fs.existsSync(svgPath), true, `missing assets/${base}.svg`);
+
+    const pngBuf = fs.readFileSync(pngPath);
+    const svgText = fs.readFileSync(svgPath, 'utf8');
+    pngBytes.set(base, pngBuf);
+    svgTexts.set(base, svgText);
+
+    // 1. 512x512 RGBA PNG with transparent outer canvas corners
+    const { pixelAt } = parsePngMetaAndCorners(pngBuf, `assets/${base}.png`);
+    for (const [cx, cy] of [[0, 0], [511, 0], [0, 511], [511, 511]]) {
+      const [, , , alpha] = pixelAt(cx, cy);
+      assert.strictEqual(alpha, 0, `assets/${base}.png corner (${cx},${cy}) must be transparent (alpha=0), got ${alpha}`);
+    }
+
+    // 2. Exact PNG/SVG parity: 512x512 viewBox wrapping the exact lossless PNG bytes
+    assert.match(svgText, /\bwidth="512"/, `assets/${base}.svg must have width="512"`);
+    assert.match(svgText, /\bheight="512"/, `assets/${base}.svg must have height="512"`);
+    assert.match(svgText, /\bviewBox="0 0 512 512"/, `assets/${base}.svg must have viewBox="0 0 512 512"`);
+    const hrefMatch = svgText.match(/<image\b[^>]*\bhref="data:image\/png;base64,([A-Za-z0-9+/=]+)"/);
+    assert.ok(hrefMatch, `assets/${base}.svg must embed lossless base64 PNG via <image href=...>`);
+    const embeddedPng = Buffer.from(hrefMatch[1], 'base64');
+    assert.strictEqual(
+      Buffer.compare(embeddedPng, pngBuf),
+      0,
+      `assets/${base}.svg embedded PNG must match assets/${base}.png byte-for-byte`
+    );
+  }
+
+  // 3. Dark-identity polarity contract (EdgeLord default = dark Ruckus Ronica)
+  for (const alias of ['seal-dark', 'seal-ronica', 'seal-ronica-dark', 'ronica-seal']) {
+    assert.strictEqual(Buffer.compare(pngBytes.get('seal'), pngBytes.get(alias)), 0, `seal.png must match ${alias}.png`);
+    assert.strictEqual(svgTexts.get('seal'), svgTexts.get(alias), `seal.svg must match ${alias}.svg`);
+  }
+  assert.strictEqual(Buffer.compare(pngBytes.get('seal-light'), pngBytes.get('seal-ronica-light')), 0);
+  assert.strictEqual(svgTexts.get('seal-light'), svgTexts.get('seal-ronica-light'));
+  assert.notStrictEqual(Buffer.compare(pngBytes.get('seal-dark'), pngBytes.get('seal-light')), 0, 'dark and light seals must differ');
+
+  for (const alias of ['seal-ron-dark', 'ron-seal']) {
+    assert.strictEqual(Buffer.compare(pngBytes.get('seal-ron'), pngBytes.get(alias)), 0, `seal-ron.png must match ${alias}.png`);
+    assert.strictEqual(svgTexts.get('seal-ron'), svgTexts.get(alias), `seal-ron.svg must match ${alias}.svg`);
+  }
+  assert.notStrictEqual(Buffer.compare(pngBytes.get('seal-ron-dark'), pngBytes.get('seal-ron-light')), 0);
+  assert.notStrictEqual(Buffer.compare(pngBytes.get('seal-ronica-dark'), pngBytes.get('seal-ron-dark')), 0);
+
+  // 4. Verify dark ground pixel vs light ground pixel on the verification ring band (x=256, y=110)
+  const darkBand = parsePngMetaAndCorners(pngBytes.get('seal-dark'), 'seal-dark.png').pixelAt(256, 110);
+  const lightBand = parsePngMetaAndCorners(pngBytes.get('seal-light'), 'seal-light.png').pixelAt(256, 110);
+  const darkLuma = 0.299 * darkBand[0] + 0.587 * darkBand[1] + 0.114 * darkBand[2];
+  const lightLuma = 0.299 * lightBand[0] + 0.587 * lightBand[1] + 0.114 * lightBand[2];
+  assert.ok(darkLuma < 40 && darkBand[3] === 255, `seal-dark.png ring band must be dark opaque, got rgba(${darkBand.join(',')})`);
+  assert.ok(lightLuma > 220 && lightBand[3] === 255, `seal-light.png ring band must be light opaque, got rgba(${lightBand.join(',')})`);
 });
