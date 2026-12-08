@@ -65,7 +65,8 @@
       "toxiproxy",
       "k6",
       "vegeta",
-      "cargo-fuzz"
+      "cargo-fuzz",
+      "crew-graph"
     ],
     "datasets": [
       "adversarial-seclists-blns",

@@ -2,16 +2,21 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 
 const {
   TOOL_CATALOG,
   SUPPORTED_TOOLS,
+  CREW_GRAPH_RELEASE_BASE_URL,
   ToolInstallerError,
   verifyPathNoSymlinkLstat,
+  parseSha256Sums,
+  verifyBufferSha256,
   parseArgs,
   runInstallTools,
   runCli,
@@ -64,7 +69,17 @@ test('1. scripts/install-tools.js enforces zero curl|sh, shell: false, and lstat
   assert.ok(/fs\.lstatSync\s*\(/.test(source), 'must use fs.lstatSync for fail-closed symlink checks');
 
   // Every catalog strategy must use a clean package manager with zero shell pipes or metacharacters.
-  assert.deepEqual(SUPPORTED_TOOLS, ['schemathesis', 'toxiproxy', 'k6', 'vegeta', 'cargo-fuzz']);
+  assert.deepEqual(SUPPORTED_TOOLS, ['schemathesis', 'toxiproxy', 'k6', 'vegeta', 'cargo-fuzz', 'crew-graph']);
+  assert.equal(new RegExp('openasocket/' + 'rustygraphify', 'i').test(source), false, 'must never reference private rustygraphify repo URL');
+  assert.equal(TOOL_CATALOG['crew-graph'].homepage, 'https://github.com/openasocket/crew-graph');
+  assert.equal(CREW_GRAPH_RELEASE_BASE_URL, 'https://github.com/openasocket/crew-graph/releases/latest/download');
+  assert.deepEqual(TOOL_CATALOG['crew-graph'].strategies.darwin[0].args, [
+    'install',
+    '--git',
+    'https://github.com/openasocket/crew-graph.git',
+    '--locked',
+    'crew-graph',
+  ]);
   for (const spec of Object.values(TOOL_CATALOG)) {
     for (const stratList of Object.values(spec.strategies)) {
       for (const strat of stratList) {
@@ -303,6 +318,141 @@ process.exit(0);
     const trace = JSON.parse(fs.readFileSync(traceFile, 'utf8'));
     assert.deepEqual(trace.leaked, [], `hostile env vars leaked into installer subprocess: ${trace.leaked.join(',')}`);
     assert.ok(trace.argv.includes('install'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function buildSingleFileTarGz(fileName, contentBuf) {
+  const header = Buffer.alloc(512, 0);
+  header.write(fileName, 0, Math.min(100, fileName.length), 'utf8');
+  header.write('0000755\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  const sizeOct = contentBuf.length.toString(8).padStart(11, '0') + '\0';
+  header.write(sizeOct, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.fill(0x20, 148, 156);
+  header[156] = 0x30; // '0' regular file
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i];
+  header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+
+  const padLen = (512 - (contentBuf.length % 512)) % 512;
+  const tar = Buffer.concat([header, contentBuf, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]);
+  return zlib.gzipSync(tar);
+}
+
+test('5. Option A crew-graph: solo SHA-256 prebuilt install, checksum fail-closed, and crew-flashmob ownership deferral', () => {
+  const tmp = makeTmpDir('edgelord-it-crewgraph-');
+  const binDir = path.join(tmp, 'bin');
+  const crewDir = path.join(tmp, 'crew-cfg');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(crewDir, { recursive: true });
+
+  try {
+    const soloEnv = {
+      PATH: '',
+      HOME: tmp,
+      USERPROFILE: tmp,
+      CREW_CONFIG_DIR: crewDir,
+      TMPDIR: os.tmpdir(),
+    };
+
+    // 5a. Solo --dry-run plans prebuilt GitHub Release asset + cargo fallback from openasocket/crew-graph
+    const dryRes = runInstallTools({
+      tools: ['crew-graph'],
+      dryRun: true,
+      cwd: tmp,
+      env: soloEnv,
+      platform: 'darwin',
+      arch: 'arm64',
+    });
+    assert.equal(dryRes.exitCode, 0);
+    assert.equal(dryRes.results[0].status, 'dry-run');
+    assert.equal(dryRes.results[0].plannedPrebuiltAsset, 'crew-graph-aarch64-apple-darwin.tar.gz');
+    assert.equal(
+      dryRes.results[0].plannedReleaseUrl,
+      'https://github.com/openasocket/crew-graph/releases/latest/download/crew-graph-aarch64-apple-darwin.tar.gz'
+    );
+    assert.equal(dryRes.results[0].plannedCommand, 'cargo');
+    assert.ok(dryRes.results[0].plannedArgs.includes('https://github.com/openasocket/crew-graph.git'));
+
+    // 5b. SHA-256 mismatch fails closed without writing binary
+    const fakeBinBody = Buffer.from('#!/bin/sh\necho "crew-graph 0.1.0"\n', 'utf8');
+    const archiveBuf = buildSingleFileTarGz('crew-graph', fakeBinBody);
+    const validSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+    const wrongSha = '0'.repeat(64);
+    assert.equal(parseSha256Sums(`${validSha}  crew-graph-aarch64-apple-darwin.tar.gz\n`, 'crew-graph-aarch64-apple-darwin.tar.gz'), validSha);
+    assert.equal(verifyBufferSha256(archiveBuf, validSha).ok, true);
+    assert.equal(verifyBufferSha256(archiveBuf, wrongSha).ok, false);
+
+    const mismatchRes = runInstallTools({
+      tools: ['crew-graph'],
+      cwd: tmp,
+      env: soloEnv,
+      binDir,
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchPrebuiltRelease: (target) => ({
+        ok: true,
+        sumsText: `${wrongSha}  ${target.asset}\n`,
+        archiveBuffer: archiveBuf,
+      }),
+    });
+    assert.equal(mismatchRes.exitCode, 1);
+    assert.equal(mismatchRes.results[0].status, 'checksum-mismatch');
+    assert.equal(fs.existsSync(path.join(binDir, 'crew-graph')), false, 'tampered archive must never be written');
+
+    // 5c. Matching SHA-256 extracts & installs crew-graph atomically into --bin-dir
+    if (process.platform !== 'win32') {
+      const okRes = runInstallTools({
+        tools: ['crew-graph'],
+        cwd: tmp,
+        env: soloEnv,
+        binDir,
+        platform: process.platform,
+        arch: process.arch,
+        fetchPrebuiltRelease: (target) => ({
+          ok: true,
+          sumsText: `${validSha}  ${target.asset}\n`,
+          archiveBuffer: archiveBuf,
+        }),
+      });
+      assert.equal(okRes.exitCode, 0);
+      assert.equal(okRes.results[0].status, 'installed');
+      assert.equal(okRes.results[0].manager, 'github-release-sha256');
+      assert.equal(okRes.results[0].sha256, validSha);
+      assert.equal(fs.existsSync(path.join(binDir, 'crew-graph')), true);
+      fs.unlinkSync(path.join(binDir, 'crew-graph'));
+    }
+
+    // 5d. CrewFlashMob ownership deferral via $CREW_CONFIG_DIR/graph-owner.json
+    fs.writeFileSync(
+      path.join(crewDir, 'graph-owner.json'),
+      JSON.stringify({ schemaVersion: 1, owner: 'crew-flashmob', version: '0.5.0' }) + '\n'
+    );
+    let fetchCalled = false;
+    const deferRes = runInstallTools({
+      tools: ['crew-graph'],
+      cwd: tmp,
+      env: soloEnv,
+      binDir,
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchPrebuiltRelease: () => {
+        fetchCalled = true;
+        return { ok: false, error: 'should not be called' };
+      },
+    });
+    assert.equal(deferRes.exitCode, 0);
+    assert.equal(deferRes.failedCount, 0);
+    assert.equal(fetchCalled, false, 'must not download or overwrite crew-graph when crew-flashmob owns it');
+    assert.equal(deferRes.results[0].status, 'managed-by-crew-flashmob');
+    assert.equal(deferRes.results[0].managedBy, 'crew-flashmob');
+    assert.match(deferRes.results[0].reason, /crew-flashmob/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -1684,7 +1684,7 @@ function formatHelpText() {
     '  --harness <id[,id...]>                    Sync only selected harness(es): claude, codex, copilot, grok, antigravity, gemini, pi, opencode, cursor (repeatable; alias: --harnesses)',
     '  --sloptimize[=auto|enabled|disabled]      Configure SlopTimize (st) policy (default: CREW_SLOPTIMIZE_MODE or auto)',
     '  --no-sloptimize                           Disable SlopTimize (st) token-savings prefixing',
-    '  --graph-nav[=auto|enabled|disabled]       Configure RustyGraphify graph navigation policy (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
+    '  --graph-nav[=auto|enabled|disabled]       Configure CrewGraph (crew-graph) graph navigation policy (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
     '  --no-graph-nav                            Disable graph navigation lazy-loading',
     '  --antigravity-mode=<skills|agents>        Configure Antigravity delegation mode (default: CREW_ANTIGRAVITY_MODE or skills)',
     '  --antigravity-skills                      Use 1x Antigravity skills mode (disables custom agents dir)',

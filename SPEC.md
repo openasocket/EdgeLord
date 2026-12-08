@@ -23,7 +23,7 @@ EdgeLord/
 ├── crew-persona.json                # §4.5 self-describing persona descriptor (id: edgelord, pipelinePriority: 60)
 ├── gemini-extension.json            # Gemini CLI manifest (contextFileName: AGENTS.md)
 ├── .edgelord.json                   # Sanitized repo-local red-team & chaos store (sole writer: EdgeLord)
-├── .gitignore                       # Ignores /rustygraphify-out/, /.sloptimize/, local caches & temp state
+├── .gitignore                       # Ignores /.crew/graph.json, /.propellerhead-graph/, /rustygraphify-out/, /.sloptimize/, local caches & temp state
 ├── .claude-plugin/
 │   ├── plugin.json                  # Claude Code plugin manifest (declares hooks: ["./hooks/claude-hooks.json"])
 │   └── marketplace.json             # Claude Code marketplace descriptor
@@ -85,7 +85,7 @@ EdgeLord/
 │   ├── corpus.js                    # 7 hostile vector arrays + runHostileCampaign, runConcurrencyChaos, generateLoadSpikePayload
 │   ├── campaign.js                  # .edgelord.json store, .neckbeard.json + scanFallbackBridgeTargets() selector, INV-LLM-07 cap, censorship
 │   ├── memory.js                    # §4.3 Unified $CREW_CONFIG_DIR 3-Tier Memory, GRPO scoring, Anti-Rut decay, Enclave Wall & Inspector
-│   ├── tooling.js                   # Tri-state SlopTimize (`st`) and RustyGraphify graph-navigation policy & lazy prompt loader
+│   ├── tooling.js                   # Tri-state SlopTimize (`st`) and CrewGraph (`crew-graph`) graph-navigation policy, Option A ownership handoff & lazy prompt loader
 │   ├── guard.js                     # PreToolUse guard: secrets/GENERIC_SECRET/UNSAFE_*, .ai-audit/**, sibling stores, censorship, mocks, DLP, innerHTML, memory/enclave walls
 │   ├── prompt.js                    # UserPromptSubmit: /|@|$ commands, on|enable|off|disable|status, levels/ultra, persona, target, corpus, verify, share, memory, crew, one-shot, branch slashes
 │   ├── session-start.js             # Standalone Standby (0B), lazy ensemble leader election (CREW_EAGER_LOAD=1), rules + targets + PRISM + tooling + memory digest
@@ -156,8 +156,8 @@ EdgeLord/
 - **Layer 2 `Stop` Gate (`hooks/stop.js`):** Registered in `hooks/claude-hooks.json` as `Stop`. When active at `full`/`paranoid` and the session transcript shows modified code files without an EdgeLord audit/report marker, emits `{ decision: "block", reason }` to enforce red-team, Source Comment DLP, and `.innerHTML` verification before finishing (always allows clean exit when `stop_hook_active: true`, `EDGELORD_STOP_GATE=0`, `lite`/`off`, or `CREW_SOLO_PERSONA` targets another persona).
 
 ### 3.6 Tri-State Tooling Integration (`hooks/tooling.js`)
-- Governs optional SlopTimize (`st`) shell prefixing and RustyGraphify graph navigation via tri-state modes (`auto | enabled | disabled`, default `auto`) resolved fail-closed from CLI flags, env (`ST_DISABLED=1`, `CREW_SLOPTIMIZE_MODE`, `CREW_GRAPH_NAVIGATION_MODE`, `CREW_SLOPTIMIZE_PROMPT`, `CREW_GRAPH_NAVIGATION_PROMPT`), `~/.config/edgelord/config.json`, and `$CREW_CONFIG_DIR/registry.json`.
-- Probes PATH binaries and local `rustygraphify-out/graph.json` / `.sloptimize` / `SLOP_SERVER_URL` without symlinks; lazy-loads prompt guides on demand only when active and emits zero `st` prefixing when `st` is absent or disabled.
+- Governs optional SlopTimize (`st`) shell prefixing and CrewGraph (`crew-graph`) graph navigation via tri-state modes (`auto | enabled | disabled`, default `auto`) resolved fail-closed from CLI flags, env (`ST_DISABLED=1`, `CREW_SLOPTIMIZE_MODE`, `CREW_GRAPH_NAVIGATION_MODE`, `CREW_SLOPTIMIZE_PROMPT`, `CREW_GRAPH_NAVIGATION_PROMPT`), `~/.config/edgelord/config.json`, and `$CREW_CONFIG_DIR/registry.json`.
+- Probes PATH binaries (`crew-graph`, `st`) and local `.crew/graph.json` (with read-only legacy fallback `.propellerhead-graph/graph.json` -> `rustygraphify-out/graph.json`) / `.sloptimize` / `SLOP_SERVER_URL` without symlinks; respects Option A `$CREW_CONFIG_DIR/graph-owner.json` (`owner: "crew-flashmob"` yields writes to `crew-flashmob graph refresh`, solo builds use `crew-graph build --json --owner edgelord --respect-owner`); lazy-loads prompt guides on demand only when active and emits zero `st` prefixing when `st` is absent or disabled.
 
 ### 3.7 Cross-Harness Installer, Antigravity 1×/4× Mode & Filesystem Safety (`scripts/install-all.js`, `scripts/antigravity-mode.js`, `lib/fs-safe.js`)
 - **`lib/fs-safe.js`:** Shared zero-dep primitives for ancestor/tree symlink rejection, bounded `O_NOFOLLOW` reads, unpredictable `O_EXCL` atomic writes (`writeAtomicNoFollow`, `appendFileNoFollow`), `copyTreeSafe`, and plain JSON object validation.
