@@ -2,7 +2,7 @@
 'use strict';
 // Bounded on-demand CLI entry point for EdgeLord's local Chaos & Hostile Reproducer Engine.
 // Pure Node >= 18 stdlib; zero external npm dependencies.
-// Dispatches: fuzz, race, crash-sim, openapi, toxiproxy, load, datasets, sarif-intake, audit-diff.
+// Dispatches: fuzz, race, crash-sim, openapi, toxiproxy, load, datasets, sarif-intake, audit-diff, update.
 // Invariants:
 //   - Strict flag & subcommand validation (unknown flags/subcommands exit 2 with concise JSON error)
 //   - Default stdout JSON capped at <= 8192 UTF-8 bytes (including trailing LF)
@@ -64,6 +64,12 @@ const {
   StaticGateAuditError,
   auditDiff,
 } = require('./static-gate-audit');
+const {
+  parseIntervalHours,
+  checkAndMaybeAutoUpdate,
+  updateAutoUpdateConfig,
+  getAutoUpdateStatusSummary,
+} = require('../lib/auto-update');
 
 const MAX_UINT32 = 0xffffffff;
 const MAX_JSON_PAYLOAD_BYTES = MAX_SUMMARY_BYTES - 1; // Reserve 1 byte for trailing LF
@@ -802,6 +808,22 @@ const SUBCOMMAND_SPECS = new Map([
       ['--base', { type: 'string', key: 'base' }],
     ]),
   }],
+  ['update', {
+    summary: 'Inspect, configure, or run EdgeLord solo daily (24h) auto-update (defers to CrewFlashMob when present)',
+    usage: 'edgelord-chaos update [status|check|config] [--background] [--force] [--check-only] [--enable|--disable|--toggle] [--interval-hours <1..168>] [--harness <id>] [--json]',
+    maxPositionals: 1,
+    flags: buildFlagMap([
+      ...COMMON_FLAGS,
+      ['--background', { type: 'boolean', key: 'background' }],
+      ['--force', { type: 'boolean', key: 'force' }],
+      ['--check-only', { type: 'boolean', key: 'checkOnly' }],
+      ['--enable', { type: 'boolean', key: 'enable' }],
+      ['--disable', { type: 'boolean', key: 'disable' }],
+      ['--toggle', { type: 'boolean', key: 'toggle' }],
+      ['--interval-hours', { type: 'string', key: 'intervalHours' }],
+      ['--harness', { type: 'string', key: 'harness' }],
+    ]),
+  }],
 ]);
 
 const SUBCOMMAND_NAMES = Object.freeze([...SUBCOMMAND_SPECS.keys()]);
@@ -925,6 +947,7 @@ function formatRootHelpText() {
     '  datasets      Offline SHA-256-verified dataset status & bounded queries (zero network)',
     '  sarif-intake  TinFoil SARIF v2.1.0 triage, reproducer generation & inbox writer',
     '  audit-diff    Deterministic static Gate 2 / DLP / secret / DOM-XSS diff auditor',
+    '  update        Solo 24h auto-update status, config & check (defers to CrewFlashMob)',
     '',
     'Global Options:',
     '  -h, --help      Show usage (pass after a subcommand for subcommand options)',
@@ -1476,6 +1499,70 @@ async function handleAuditDiff(opts, ctx) {
   }
 }
 
+const ALLOWED_UPDATE_ACTIONS = new Set(['status', 'check', 'config']);
+
+async function handleUpdate(opts, ctx) {
+  const rawAction = Array.isArray(opts._positionals) && opts._positionals[0]
+    ? String(opts._positionals[0]).trim().toLowerCase()
+    : 'status';
+  if (!ALLOWED_UPDATE_ACTIONS.has(rawAction)) {
+    throw new CliUsageError(
+      `Invalid update action "${sanitizeBrief(rawAction, 32)}": expected status, check, or config`,
+      { subcommand: 'update' }
+    );
+  }
+
+  const harness = opts.harness !== undefined ? String(opts.harness).trim() : null;
+  if (opts.harness !== undefined && !harness) {
+    throw new CliUsageError('Invalid --harness: expected non-empty harness id', { subcommand: 'update' });
+  }
+
+  if (rawAction === 'status') {
+    if (opts.enable || opts.disable || opts.toggle || opts.intervalHours !== undefined || opts.force || opts.checkOnly) {
+      throw new CliUsageError('update status does not accept config/check flags', { subcommand: 'update' });
+    }
+    return getAutoUpdateStatusSummary({ env: ctx.env, harness });
+  }
+
+  if (rawAction === 'config') {
+    if (opts.force || opts.checkOnly) {
+      throw new CliUsageError('update config does not accept --force or --check-only', { subcommand: 'update' });
+    }
+    const modeCount = [opts.enable, opts.disable, opts.toggle].filter(Boolean).length;
+    if (modeCount > 1) {
+      throw new CliUsageError('Specify at most one of --enable, --disable, or --toggle', { subcommand: 'update' });
+    }
+    const patch = {};
+    if (opts.enable) patch.enabled = true;
+    if (opts.disable) patch.enabled = false;
+    if (opts.toggle) patch.toggle = true;
+    if (opts.intervalHours !== undefined) {
+      try {
+        patch.intervalHours = parseIntervalHours(opts.intervalHours);
+      } catch (err) {
+        throw new CliUsageError(err.message, { subcommand: 'update' });
+      }
+    }
+    try {
+      updateAutoUpdateConfig(patch, { env: ctx.env });
+    } catch (err) {
+      throw new CliValidationError(err && err.message ? err.message : String(err), null, 'UPDATE_CONFIG_ERROR', 1);
+    }
+    return getAutoUpdateStatusSummary({ env: ctx.env, harness });
+  }
+
+  // rawAction === 'check'
+  if (opts.enable || opts.disable || opts.toggle || opts.intervalHours !== undefined) {
+    throw new CliUsageError('update check does not accept config flags', { subcommand: 'update' });
+  }
+  return checkAndMaybeAutoUpdate({
+    env: ctx.env,
+    force: Boolean(opts.force),
+    checkOnly: Boolean(opts.checkOnly),
+    harness,
+  });
+}
+
 const SUBCOMMAND_HANDLERS = new Map([
   ['fuzz', handleFuzz],
   ['race', handleRace],
@@ -1486,6 +1573,7 @@ const SUBCOMMAND_HANDLERS = new Map([
   ['datasets', handleDatasets],
   ['sarif-intake', handleSarifIntake],
   ['audit-diff', handleAuditDiff],
+  ['update', handleUpdate],
 ]);
 
 /**
@@ -1609,8 +1697,12 @@ async function runCli(argv = [], options = {}) {
 
   try {
     const summary = await handler(parsedOpts, { cwd, env });
+    if (first === 'update' && parsedOpts.background === true) {
+      const exitCode = summary && summary.ok === false ? 1 : 0;
+      return { exitCode, stdout: '', stderr: '', summary };
+    }
     const stdout = serializeBoundedJson(summary, MAX_SUMMARY_BYTES);
-    const exitCode = summary && summary.status === 'FAULT' ? 1 : 0;
+    const exitCode = (summary && (summary.status === 'FAULT' || summary.ok === false)) ? 1 : 0;
     return { exitCode, stdout, stderr: '', summary };
   } catch (err) {
     const exitCode = err && typeof err.exitCode === 'number' ? err.exitCode : 1;

@@ -17,6 +17,7 @@ const {
 const { readEdgelordConfig, syncTelemetryWorkspace, formatEdgelordContext } = require('./campaign');
 const { formatCompactMemoryDigest } = require('./memory');
 const { formatToolingContext } = require('./tooling');
+const { maybeSpawnBackgroundUpdateCheck } = require('../lib/auto-update');
 
 function buildFullEdgelordContext(input = {}, env = process.env, ensembleInfoOverride = null, levelOverride = null) {
   const safeInput = input || {};
@@ -53,6 +54,13 @@ module.exports = { buildFullEdgelordContext, buildFullContext: buildFullEdgelord
 if (require.main === module) {
   (async () => {
     const input = await readInput();
+    try {
+      const explicitHarness =
+        input && typeof input.harness === 'string' && input.harness.trim()
+          ? input.harness.trim()
+          : null;
+      maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: explicitHarness });
+    } catch { /* best-effort; zero stdout, never block SessionStart */ }
     const sessionId = input.session_id || input.sessionId || '';
     const cwd = input.cwd || process.cwd();
     const act = _act.resolveActivation('edgelord', sessionId, process.env, {

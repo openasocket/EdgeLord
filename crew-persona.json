@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "edgelord",
   "handle": "EdgeLord",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "kind": "universal",
   "squad": "build",
   "pipelinePriority": 60,
@@ -58,7 +58,8 @@
       "load",
       "datasets",
       "sarif-intake",
-      "audit-diff"
+      "audit-diff",
+      "update"
     ],
     "optionalTools": [
       "schemathesis",

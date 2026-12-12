@@ -18,7 +18,7 @@ EdgeLord/
 ├── LICENSE                          # GNU AGPL-3.0-only license
 ├── SPEC.md                          # This Maestro engineering specification
 ├── CREW_PROTOCOL.md                 # 13-Persona Crew Universe + §4.5 dynamic DomainCraft personas protocol & memory spec
-├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.2.3")
+├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.2.4")
 ├── plugin.json                      # Root plugin manifest (skills, agents; no hooks key)
 ├── crew-persona.json                # §4.5 self-describing persona descriptor (id: edgelord, pipelinePriority: 60)
 ├── gemini-extension.json            # Gemini CLI manifest (contextFileName: AGENTS.md)
