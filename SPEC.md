@@ -18,7 +18,7 @@ EdgeLord/
 ├── LICENSE                          # GNU AGPL-3.0-only license
 ├── SPEC.md                          # This Maestro engineering specification
 ├── CREW_PROTOCOL.md                 # 13-Persona Crew Universe + §4.5 dynamic DomainCraft personas protocol & memory spec
-├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.2.2")
+├── package.json                     # Zero-dependency Node package ("name": "edgelord", "version": "0.2.3")
 ├── plugin.json                      # Root plugin manifest (skills, agents; no hooks key)
 ├── crew-persona.json                # §4.5 self-describing persona descriptor (id: edgelord, pipelinePriority: 60)
 ├── gemini-extension.json            # Gemini CLI manifest (contextFileName: AGENTS.md)
@@ -52,8 +52,8 @@ EdgeLord/
 ├── rules/
 │   └── edgelord.mdc                 # Cursor rule file (alwaysApply: false & core EdgeLord directives)
 ├── agents/
-│   ├── edgelord.md                  # Native subagent definition (@edgelord / Ruckus Ron & Ronica)
-│   └── edgelord-redteam.md          # Read-only Red-Team & Chaos Auditor subagent
+│   ├── edgelord.md                  # Native subagent definition (@edgelord / Ruckus Ron & Ronica, maxTurns: 500)
+│   └── edgelord-redteam.md          # Read-only Red-Team & Chaos Auditor subagent (maxTurns: 500)
 ├── assets/                          # Dual-persona artwork & icons (logo*.png, ron-*, ronica-*, duo-hero.png, hero-character.png, badge.{svg,png}, seal.{svg,png}, favicon.ico, edgelord.icns, apple-touch-icon.png, icon-{16..512}.png)
 ├── skills/
 │   ├── edgelord/

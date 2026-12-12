@@ -401,3 +401,88 @@ test('crew-persona.json matches locked §4.5 self-describing schema and actual s
   assert.ok(!/crew cue/i.test(sparks), 'must never brand Crew Spark as Crew Cue');
 });
 
+test('agents/*.md, docs, and skills obey CrewFlashMob v0.8.8 turn-cap floors (>= 500 / >= 350) and zero soft tool-call caps', () => {
+  const FLASHMOB_HARD_MAX = 500;
+  const FLASHMOB_READONLY_FLOOR = 350;
+
+  const agentFiles = fs
+    .readdirSync(p('agents'), { withFileTypes: true })
+    .filter((ent) => ent.isFile() && ent.name.endsWith('.md'))
+    .map((ent) => `agents/${ent.name}`)
+    .sort();
+  assert.ok(agentFiles.length >= 2, 'agents/ must contain at least edgelord.md and edgelord-redteam.md');
+
+  const agentCaps = new Map();
+  for (const rel of agentFiles) {
+    const raw = readText(rel);
+    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fmMatch, `${rel} must start with YAML frontmatter`);
+    const fm = fmMatch[1];
+
+    const turnMatches = [...fm.matchAll(/^(?:maxTurns|max_turns)\s*:\s*([^\r\n#]+)/gm)];
+    assert.strictEqual(turnMatches.length, 1, `${rel} must declare exactly one maxTurns / max_turns frontmatter key`);
+    const cap = Number(turnMatches[0][1].trim());
+    assert.ok(Number.isInteger(cap), `${rel} maxTurns must be an integer, got: ${turnMatches[0][1].trim()}`);
+
+    const isReadOnly = /^\s*permissionMode\s*:\s*plan\b/m.test(fm);
+    const isAuditOrPrimary = /(?:edgelord\.md|edgelord-redteam\.md)$/.test(rel) || /\baudit(?:or)?\b/i.test(fm);
+    const requiredFloor = isAuditOrPrimary || !isReadOnly ? FLASHMOB_HARD_MAX : FLASHMOB_READONLY_FLOOR;
+
+    assert.ok(
+      cap >= requiredFloor,
+      `${rel} maxTurns=${cap} is below CrewFlashMob v0.8.8 floor (>= ${requiredFloor})`
+    );
+    agentCaps.set(rel, cap);
+  }
+
+  assert.ok(
+    agentCaps.get('agents/edgelord.md') >= FLASHMOB_HARD_MAX,
+    'agents/edgelord.md must be >= 500 (CrewFlashMob v0.8.8 hardMax)'
+  );
+  assert.ok(
+    agentCaps.get('agents/edgelord-redteam.md') >= FLASHMOB_READONLY_FLOOR &&
+      agentCaps.get('agents/edgelord-redteam.md') >= FLASHMOB_HARD_MAX,
+    'agents/edgelord-redteam.md must be >= 500 (CrewFlashMob v0.8.8 hardMax for audit agents)'
+  );
+
+  // Docs must not advertise stale low turn caps and must match agent frontmatter.
+  for (const docRel of ['README.md', 'SPEC.md']) {
+    const doc = readText(docRel);
+    for (const m of doc.matchAll(/\b(?:maxTurns|max_turns)\s*[:=]\s*(\d+)\b/g)) {
+      const documented = Number(m[1]);
+      assert.ok(
+        documented >= FLASHMOB_HARD_MAX,
+        `${docRel} documents stale turn cap "${m[0]}" below CrewFlashMob v0.8.8 floor (${FLASHMOB_HARD_MAX})`
+      );
+    }
+  }
+  const readme = readText('README.md');
+  assert.ok(
+    readme.includes(`maxTurns: ${agentCaps.get('agents/edgelord.md')}`),
+    'README.md must reflect agents/edgelord.md maxTurns'
+  );
+  assert.ok(
+    readme.includes(`maxTurns: ${agentCaps.get('agents/edgelord-redteam.md')}`),
+    'README.md must reflect agents/edgelord-redteam.md maxTurns'
+  );
+
+  // Skills, agent briefs, and rules must not include soft tool-call caps (e.g., "at most 20 tool calls").
+  const skillFiles = fs
+    .readdirSync(p('skills'), { withFileTypes: true })
+    .filter((ent) => ent.isDirectory())
+    .map((ent) => `skills/${ent.name}/SKILL.md`)
+    .sort();
+  const briefFiles = [...agentFiles, ...skillFiles, 'AGENTS.md', 'rules/edgelord.mdc'];
+  const softToolCallCapRe =
+    /\b(?:at\s+most|no\s+more\s+than|max(?:imum)?(?:\s+of)?|cap(?:ped)?\s+at|limit(?:ed)?\s+to|<=)\s*\d+\s+tool[- ]?calls?\b|\b\d+\s+tool[- ]?calls?\s+(?:max(?:imum)?|limit|cap)\b/i;
+
+  for (const rel of briefFiles) {
+    const text = readText(rel);
+    assert.strictEqual(
+      softToolCallCapRe.test(text),
+      false,
+      `${rel} must not contain a soft tool-call cap matching ${softToolCallCapRe}`
+    );
+  }
+});
+

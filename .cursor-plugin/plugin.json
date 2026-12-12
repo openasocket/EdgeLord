@@ -1,7 +1,7 @@
 {
   "name": "edgelord",
   "displayName": "EdgeLord",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "If a parser, trust boundary, lock, or prompt template can be broken by a hostile payload, race storm, or boundary escape, break it with an executable reproducer before production traffic does.",
   "author": {
     "name": "edgelord contributors"

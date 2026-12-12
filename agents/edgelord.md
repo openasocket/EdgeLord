@@ -8,7 +8,7 @@ description: >
   lead agent to attack changed trust boundaries with concrete hostile payloads
   and deterministic reproducers.
 disallowedTools: Agent, Task, TeamCreate
-maxTurns: 30
+maxTurns: 500
 ---
 
 # EdgeLord Subagent (`Ruckus Ronnie` — `Ruckus Ronica` / `Ruckus Ron`)

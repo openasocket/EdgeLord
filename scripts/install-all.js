@@ -287,9 +287,9 @@ function readCurrentVersion(rootDir = ROOT) {
   try {
     const raw = readRegularFileBounded(path.join(rootDir, 'package.json'), MAX_CONFIG_BYTES, 'package.json', rootDir);
     const pkg = parsePlainJsonObject(raw, 'package.json');
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.2';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.3';
   } catch {
-    return '0.2.2';
+    return '0.2.3';
   }
 }
 
