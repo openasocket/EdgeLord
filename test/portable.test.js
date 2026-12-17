@@ -235,6 +235,51 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
   }
 });
 
+test('standalone Micro-Spark hook in skills/edgelord/SKILL.md and AGENTS.md obeys <= 480 B budget, frontmatter limits, and contract tokens', () => {
+  const skillRaw = readText('skills/edgelord/SKILL.md');
+  const fmMatch = skillRaw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  assert.ok(fmMatch, 'skills/edgelord/SKILL.md must declare YAML frontmatter');
+  assert.match(fmMatch[1], /^disable-model-invocation:\s*true$/m, 'skills/edgelord/SKILL.md must keep disable-model-invocation: true');
+  const descMatch = fmMatch[1].match(/^description:\s*"([^"]*)"$/m);
+  assert.ok(descMatch, 'skills/edgelord/SKILL.md must declare quoted description');
+  assert.ok(
+    Buffer.byteLength(descMatch[1], 'utf8') <= 140,
+    `skills/edgelord/SKILL.md description exceeded <= 140 B (${Buffer.byteLength(descMatch[1], 'utf8')} B)`
+  );
+
+  for (const rel of ['skills/edgelord/SKILL.md', 'AGENTS.md']) {
+    const lines = readText(rel).split(/\r?\n/);
+    const graphIdx = lines.findIndex((l) => /^- \*\*Graph Nav:\*\*/.test(l));
+    const sparkIdx = lines.findIndex((l) => /^- \*\*Micro-Spark:\*\*/.test(l));
+    assert.ok(graphIdx !== -1 && sparkIdx === graphIdx + 1, `${rel} must place Micro-Spark bullet directly beside Graph Nav`);
+
+    const sparkLine = lines[sparkIdx];
+    const sparkBytes = Buffer.byteLength(sparkLine, 'utf8');
+    assert.ok(sparkBytes <= 480, `${rel} Micro-Spark bullet exceeded <= 480 B budget (${sparkBytes} B)`);
+
+    for (const required of [
+      'CREW_MICROSPARK',
+      'CREW_MICROSPARK_STANDALONE',
+      '$CREW_CONFIG_DIR/microspark.json',
+      '0-tok skip',
+      'adversarial',
+      'Wave 2',
+      'repair',
+      'never Wave 1',
+      'HARD-constraint',
+      'SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target=',
+      'hypothesis=',
+      'check=',
+      'crew-flashmob microspark',
+      'toggle',
+      'persona-contract',
+      '--persona edgelord',
+    ]) {
+      assert.ok(sparkLine.includes(required), `${rel} Micro-Spark bullet missing required token: ${required}`);
+    }
+  }
+});
+
 test('shared pitch across all 9-harness manifests and zero local paths', () => {
   assert.strictEqual(readJson('package.json').description, PITCH);
   assert.strictEqual(readJson('plugin.json').description, PITCH);
