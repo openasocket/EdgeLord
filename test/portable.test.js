@@ -39,6 +39,24 @@ test('9-harness manifest parity and hook split', () => {
   assert.strictEqual(rootPlugin.version, pkg.version);
   assert.strictEqual(rootPlugin.skills, './skills');
 
+  // Lockstep version parity across all 9 versioned manifests.
+  for (const manifestRel of [
+    'plugin.json',
+    'crew-persona.json',
+    'gemini-extension.json',
+    '.claude-plugin/plugin.json',
+    '.codex-plugin/plugin.json',
+    '.cursor-plugin/plugin.json',
+    '.github/plugin/plugin.json',
+  ]) {
+    assert.strictEqual(readJson(manifestRel).version, pkg.version, `${manifestRel} version must match package.json (${pkg.version})`);
+  }
+  assert.strictEqual(
+    readJson('.cursor-plugin/marketplace.json').metadata.version,
+    pkg.version,
+    `.cursor-plugin/marketplace.json metadata.version must match package.json (${pkg.version})`
+  );
+
   const hasAgentsDir = fs.existsSync(p('agents')) && fs.statSync(p('agents')).isDirectory();
   for (const manifestRel of ['plugin.json', '.cursor-plugin/plugin.json']) {
     const manifest = readJson(manifestRel);
@@ -235,49 +253,90 @@ test('AGENTS.md and skills/edgelord/SKILL.md parity and line limits', () => {
   }
 });
 
-test('standalone Micro-Spark hook in skills/edgelord/SKILL.md and AGENTS.md obeys <= 480 B budget, frontmatter limits, and contract tokens', () => {
+test('standalone Micro-Spark hook in skills/edgelord/SKILL.md and AGENTS.md enforces gates, triggers, format, Wave 1 exclusion, and byte budgets', () => {
   const skillRaw = readText('skills/edgelord/SKILL.md');
+  const agentsRaw = readText('AGENTS.md');
+
+  // (e) SKILL.md byte budget + disable-model-invocation: true + description <= 140 B
+  const skillBytes = Buffer.byteLength(skillRaw, 'utf8');
+  const agentsBytes = Buffer.byteLength(agentsRaw, 'utf8');
+  assert.ok(skillBytes <= 4400, `skills/edgelord/SKILL.md exceeded <= 4400 B solo budget (${skillBytes} B)`);
+  assert.ok(skillBytes <= 8192, `skills/edgelord/SKILL.md exceeded <= 8192 B hard skill budget (${skillBytes} B)`);
+  assert.ok(agentsBytes <= 4400, `AGENTS.md exceeded <= 4400 B solo budget (${agentsBytes} B)`);
+
   const fmMatch = skillRaw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   assert.ok(fmMatch, 'skills/edgelord/SKILL.md must declare YAML frontmatter');
   assert.match(fmMatch[1], /^disable-model-invocation:\s*true$/m, 'skills/edgelord/SKILL.md must keep disable-model-invocation: true');
   const descMatch = fmMatch[1].match(/^description:\s*"([^"]*)"$/m);
-  assert.ok(descMatch, 'skills/edgelord/SKILL.md must declare quoted description');
+  assert.ok(descMatch && descMatch[1].trim().length > 0, 'skills/edgelord/SKILL.md must declare non-empty quoted description');
   assert.ok(
     Buffer.byteLength(descMatch[1], 'utf8') <= 140,
     `skills/edgelord/SKILL.md description exceeded <= 140 B (${Buffer.byteLength(descMatch[1], 'utf8')} B)`
   );
 
+  const sparkLines = new Map();
   for (const rel of ['skills/edgelord/SKILL.md', 'AGENTS.md']) {
     const lines = readText(rel).split(/\r?\n/);
     const graphIdx = lines.findIndex((l) => /^- \*\*Graph Nav:\*\*/.test(l));
-    const sparkIdx = lines.findIndex((l) => /^- \*\*Micro-Spark:\*\*/.test(l));
+    const sparkIndices = lines
+      .map((l, i) => (/^- \*\*Micro-Spark:\*\*/.test(l) ? i : -1))
+      .filter((i) => i !== -1);
+    assert.strictEqual(sparkIndices.length, 1, `${rel} must declare exactly one Micro-Spark bullet (found ${sparkIndices.length})`);
+    const sparkIdx = sparkIndices[0];
     assert.ok(graphIdx !== -1 && sparkIdx === graphIdx + 1, `${rel} must place Micro-Spark bullet directly beside Graph Nav`);
 
     const sparkLine = lines[sparkIdx];
+    sparkLines.set(rel, sparkLine);
     const sparkBytes = Buffer.byteLength(sparkLine, 'utf8');
     assert.ok(sparkBytes <= 480, `${rel} Micro-Spark bullet exceeded <= 480 B budget (${sparkBytes} B)`);
 
-    for (const required of [
-      'CREW_MICROSPARK',
-      'CREW_MICROSPARK_STANDALONE',
+    // (a) Gate & zero-bloat skip conditions
+    for (const gateToken of [
+      'CREW_MICROSPARK!=off',
+      'CREW_MICROSPARK_STANDALONE!=0',
       '$CREW_CONFIG_DIR/microspark.json',
-      '0-tok skip',
-      'adversarial',
-      'Wave 2',
-      'repair',
-      'never Wave 1',
-      'HARD-constraint',
-      'SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target=',
-      'hypothesis=',
-      'check=',
-      'crew-flashmob microspark',
-      'toggle',
-      'persona-contract',
-      '--persona edgelord',
+      '0-tok skip: off/trivial/no CLI',
     ]) {
-      assert.ok(sparkLine.includes(required), `${rel} Micro-Spark bullet missing required token: ${required}`);
+      assert.ok(sparkLine.includes(gateToken), `${rel} Micro-Spark bullet missing gate/skip condition: ${gateToken}`);
+    }
+
+    // (b) EdgeLord standalone triggers (WHEN to use)
+    const whenMatch = sparkLine.match(/When:\s*([^.]+)\./);
+    assert.ok(whenMatch, `${rel} Micro-Spark bullet must include explicit "When: ..." trigger clause`);
+    const whenClause = whenMatch[1];
+    for (const trigger of ['adversarial tests', 'Wave 2 sharpen', 'repair inversion']) {
+      assert.ok(whenClause.includes(trigger), `${rel} Micro-Spark When clause missing standalone trigger: ${trigger}`);
+    }
+
+    // (d) Wave 1 divergence exclusion (Wave 2 sharpen / standalone only)
+    assert.ok(whenClause.includes('never Wave 1'), `${rel} Micro-Spark When clause must explicitly exclude Wave 1 ("never Wave 1")`);
+    const unnegatedWave1 = sparkLine.replace(/never\s+Wave\s*1/gi, '');
+    assert.strictEqual(
+      /\bWave\s*1\b/i.test(unnegatedWave1),
+      false,
+      `${rel} Micro-Spark bullet must not permit Wave 1 divergence outside "never Wave 1"`
+    );
+
+    // (c) SPARK_HYPOTHESIS | wire format & toggle command (HOW to use)
+    const howMatch = sparkLine.match(/How:\s*(.+)$/);
+    assert.ok(howMatch, `${rel} Micro-Spark bullet must include explicit "How: ..." clause`);
+    const howClause = howMatch[1];
+    for (const howToken of [
+      '1 zero-tool HARD-constraint check',
+      'hostile/degenerate',
+      '1-3',
+      '`SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target=<t> | hypothesis=<h> | check=<c>`',
+      '`crew-flashmob microspark toggle|persona-contract --persona edgelord`',
+    ]) {
+      assert.ok(howClause.includes(howToken), `${rel} Micro-Spark How clause missing required contract token: ${howToken}`);
     }
   }
+
+  assert.strictEqual(
+    sparkLines.get('skills/edgelord/SKILL.md'),
+    sparkLines.get('AGENTS.md'),
+    'Micro-Spark bullet in skills/edgelord/SKILL.md and AGENTS.md must match byte-for-byte'
+  );
 });
 
 test('shared pitch across all 9-harness manifests and zero local paths', () => {
