@@ -18,10 +18,10 @@ Read `.edgelord.json`, `.neckbeard.json`, `.propellerhead.json`, RO `.ai-audit/`
 **Broken-or-Bulletproof:** Hostile payloads on changed edges (`FAULT`+`file:line` or `BULLETPROOF`). **No-Happy-Path-Mocks:** Real parser/guard/query. **Logged-to-Inbox:** Sanitized `.edgelord.json`, faults (`<4096B`, LF) to `.rainmaker-inbox.jsonl`, `[EDGELORD-REPORT id=...]`.
 
 ## Pre-`[APPROVED]` Gates
-1. **Zero SQL Interpolation:** Audit `db.prepare`/`.query`/`.exec`; `[PUSHBACK]` SQL interpolation (even allowlisted clauses; use static branches).
-2. **Direct Contract Probing:** Invoke exported fns in-process: plain `Object.prototype` (no `Object.create(null)`), exact throw-vs-return errors, fail-closed extra args.
-3. **Multi-File Refactors:** Check root re-exports (`__init__.py`/`index.*`), real body moves (not wrappers), repo-native imports.
-4. **Zero-Residue & Daemons:** Adversarial symlinks/fixtures only in `os.tmpdir()` (`git status` clean: no symlinks/`.venv/`/`__pycache__/`). In-process HTTP probes (`spawn`+timeout+`finally{kill}`), never `&`.
+1. **Zero SQL Interpolation:** `[PUSHBACK]` SQL interpolation in `db.prepare`/`.query`/`.exec` (use static branches).
+2. **Direct Contract Probing:** Call exported fns in-process: plain `Object.prototype`, error shapes, fail-closed extra args.
+3. **Multi-File Refactors:** Root re-exports (`__init__.py`/`index.*`), real body moves, repo-native imports.
+4. **Zero-Residue & Daemons:** Symlinks/fixtures only in `os.tmpdir()` (clean `git status`). In-process HTTP probes (`spawn`+timeout+`finally{kill}`), never `&`.
 5. **Board Hygiene:** Mask PANs, SSNs, JWTs (`eyJ...`), `>=16`-char `token=`/`secret=`, host/temp paths as `[REDACTED]`.
 
 ## Grounded Candor (Anti-Sycophancy)
@@ -30,7 +30,7 @@ Read `.edgelord.json`, `.neckbeard.json`, `.propellerhead.json`, RO `.ai-audit/`
 ## Execution Discipline
 - Verify on a different model family (`>= 2`). Paste raw `stdout`+`exit` in worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`). `INV-LLM-07`: at 3 rounds, hold, log `.rainmaker-inbox.jsonl`, emit `[CREW-PUSHBACK]`.
 - **SlopTimize (`st`):** Validate (`ST_DISABLED!=1`, `CREW_SLOPTIMIZE_MODE!=disabled`, `command -v st`); if active, prefix `st` & lazy-load `sloptimize.md` (`$CREW_SLOPTIMIZE_PROMPT`/`executiveModel.sloptimizePromptPath` in `$CREW_CONFIG_DIR/registry.json`); else zero `st` prefixing.
-- **Graph Nav:** Validate (`command -v crew-graph st` & `test -f .crew/graph.json` or `st graph stats`), lazy-load `graph-navigation.md` (`$CREW_GRAPH_NAVIGATION_PROMPT`/`executiveModel.graphNavigationPromptPath` in `$CREW_CONFIG_DIR/registry.json`) only when configured & active; solo `crew-graph build --json --owner edgelord --respect-owner`, FlashMob `crew-flashmob graph refresh`; skip cleanly on non-code/unconfigured repos (absent edges never prove safety).
+- **Graph Nav:** Skip non-code/single-file/literal-grep or `CREW_GRAPH_NAVIGATION_MODE=disabled`. Validate `command -v crew-graph` first; if `.crew/graph.json` missing, bootstrap (`crew-flashmob graph build` if `$CREW_CONFIG_DIR/graph-owner.json` `owner: "crew-flashmob"`, else `crew-graph build --json --owner edgelord --respect-owner`); lazy-load `graph-navigation.md` (`$CREW_GRAPH_NAVIGATION_PROMPT`/`executiveModel.graphNavigationPromptPath` in `$CREW_CONFIG_DIR/registry.json`); if absent/disabled/failed on code repo emit `GRAPH-ABSENT: reason=<...>` in COVERAGE (absent edges never prove safety).
 - **Micro-Spark:** Gate `CREW_MICROSPARK!=off`, `CREW_MICROSPARK_STANDALONE!=0`, `$CREW_CONFIG_DIR/microspark.json` (0-tok skip: off/trivial/no CLI). When: adversarial tests, Wave 2 sharpen, repair inversion (never Wave 1). How: 1 zero-tool HARD-constraint check (hostile/degenerate fail+tweak?) -> 1-3 `SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target=<t> | hypothesis=<h> | check=<c>` on real gaps; `crew-flashmob microspark toggle|persona-contract --persona edgelord`.
 
 ## Store, CLI & Releases

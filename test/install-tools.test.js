@@ -12,8 +12,12 @@ const { spawnSync } = require('child_process');
 const {
   TOOL_CATALOG,
   SUPPORTED_TOOLS,
+  MIN_CREW_GRAPH_VERSION,
   CREW_GRAPH_RELEASE_BASE_URL,
   ToolInstallerError,
+  parseSemver,
+  compareSemver,
+  evaluateCrewGraphVersion,
   verifyPathNoSymlinkLstat,
   parseSha256Sums,
   verifyBufferSha256,
@@ -453,6 +457,91 @@ test('5. Option A crew-graph: solo SHA-256 prebuilt install, checksum fail-close
     assert.equal(deferRes.results[0].status, 'managed-by-crew-flashmob');
     assert.equal(deferRes.results[0].managedBy, 'crew-flashmob');
     assert.match(deferRes.results[0].reason, /crew-flashmob/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('6. Offline MIN_CREW_GRAPH_VERSION=0.4.0 check, --upgrade / crew-flashmob graph upgrade hint, and --enclave hard-block', () => {
+  assert.equal(MIN_CREW_GRAPH_VERSION, '0.4.0');
+  assert.equal(TOOL_CATALOG['crew-graph'].minVersion, '0.4.0');
+  assert.equal(parseSemver('crew-graph 0.3.2'), '0.3.2');
+  assert.equal(compareSemver('0.3.9', '0.4.0'), -1);
+  assert.equal(compareSemver('0.4.0', '0.4.0'), 0);
+  assert.equal(compareSemver('0.5.1', '0.4.0'), 1);
+  assert.deepEqual(evaluateCrewGraphVersion('crew-graph 0.3.2'), {
+    installedVersion: '0.3.2',
+    minVersion: '0.4.0',
+    outdated: true,
+  });
+  assert.deepEqual(evaluateCrewGraphVersion('crew-graph 0.4.0'), {
+    installedVersion: '0.4.0',
+    minVersion: '0.4.0',
+    outdated: false,
+  });
+  assert.equal(parseArgs(['--tools', 'crew-graph', '--upgrade']).upgrade, true);
+
+  const tmp = makeTmpDir('edgelord-it-cg-ver-');
+  const stubBin = path.join(tmp, 'bin');
+  const crewDir = path.join(tmp, 'crew-cfg');
+  fs.mkdirSync(stubBin, { recursive: true });
+  fs.mkdirSync(crewDir, { recursive: true });
+
+  try {
+    // 6a. Outdated offline crew-graph (0.3.2 < 0.4.0) emits outdated: true + solo --upgrade hint
+    writeExecutableScript(stubBin, 'crew-graph', 'console.log("crew-graph 0.3.2"); process.exit(0);');
+    const env = {
+      PATH: stubBin,
+      HOME: tmp,
+      USERPROFILE: tmp,
+      CREW_CONFIG_DIR: crewDir,
+      TMPDIR: os.tmpdir(),
+    };
+
+    const checkOld = runInstallTools({ tools: ['crew-graph'], checkOnly: true, cwd: tmp, env, platform: 'darwin', arch: 'arm64' });
+    assert.equal(checkOld.exitCode, 0);
+    assert.equal(checkOld.results[0].installed, true);
+    assert.equal(checkOld.results[0].installedVersion, '0.3.2');
+    assert.equal(checkOld.results[0].minVersion, '0.4.0');
+    assert.equal(checkOld.results[0].outdated, true);
+    assert.match(checkOld.results[0].upgradeHint, /--upgrade/);
+
+    // 6b. Solo --upgrade --dry-run previews upgrade action with cargo --force and zero execution
+    const dryUpgrade = runInstallTools({ tools: ['crew-graph'], upgrade: true, dryRun: true, cwd: tmp, env, platform: 'darwin', arch: 'arm64' });
+    assert.equal(dryUpgrade.exitCode, 0);
+    assert.equal(dryUpgrade.results[0].status, 'dry-run');
+    assert.equal(dryUpgrade.results[0].action, 'upgrade');
+    assert.equal(dryUpgrade.results[0].outdated, true);
+    assert.ok(dryUpgrade.results[0].plannedArgs.includes('--force'));
+
+    // 6c. Live --upgrade under --enclave hard-blocks fail-closed (exit 3)
+    const enclaveUpgrade = runCli(['--tools', 'crew-graph', '--upgrade', '--enclave', '--json'], { cwd: tmp, env });
+    assert.equal(enclaveUpgrade.exitCode, 3);
+    const parsedEnclave = JSON.parse(enclaveUpgrade.stdout);
+    assert.equal(parsedEnclave.status, 'enclave-blocked');
+    assert.equal(parsedEnclave.upgrade, true);
+
+    // 6d. CrewFlashMob ownership surfaces `crew-flashmob graph upgrade` hint when outdated
+    fs.writeFileSync(
+      path.join(crewDir, 'graph-owner.json'),
+      JSON.stringify({ schemaVersion: 1, owner: 'crew-flashmob', version: '0.8.9' }) + '\n'
+    );
+    const flashmobOld = runInstallTools({ tools: ['crew-graph'], checkOnly: true, cwd: tmp, env, platform: 'darwin', arch: 'arm64' });
+    assert.equal(flashmobOld.exitCode, 0);
+    assert.equal(flashmobOld.results[0].status, 'managed-by-crew-flashmob');
+    assert.equal(flashmobOld.results[0].outdated, true);
+    assert.equal(flashmobOld.results[0].upgradeHint, 'crew-flashmob graph upgrade');
+    assert.match(flashmobOld.results[0].reason, /crew-flashmob graph upgrade/);
+
+    // 6e. Up-to-date crew-graph (0.4.0) clears outdated flag and omits upgradeHint
+    fs.unlinkSync(path.join(crewDir, 'graph-owner.json'));
+    writeExecutableScript(stubBin, 'crew-graph', 'console.log("crew-graph 0.4.0"); process.exit(0);');
+    const checkCurrent = runInstallTools({ tools: ['crew-graph'], checkOnly: true, cwd: tmp, env, platform: 'darwin', arch: 'arm64' });
+    assert.equal(checkCurrent.exitCode, 0);
+    assert.equal(checkCurrent.results[0].installedVersion, '0.4.0');
+    assert.equal(checkCurrent.results[0].minVersion, '0.4.0');
+    assert.equal(checkCurrent.results[0].outdated, false);
+    assert.equal(checkCurrent.results[0].upgradeHint, undefined);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

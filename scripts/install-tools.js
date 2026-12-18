@@ -53,6 +53,8 @@ const MAX_CHECKSUMS_BYTES = 64 * 1024;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const TOOL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MIN_CREW_GRAPH_VERSION = '0.4.0';
+const SEMVER_RE = /\bv?(\d+)\.(\d+)\.(\d+)\b/;
 
 const CREW_GRAPH_RELEASE_BASE_URL = 'https://github.com/openasocket/crew-graph/releases/latest/download';
 const ALLOWED_RELEASE_HOSTS = Object.freeze([
@@ -195,6 +197,7 @@ const TOOL_CATALOG = Object.freeze({
     id: 'crew-graph',
     binary: 'crew-graph',
     versionArgs: Object.freeze(['--version']),
+    minVersion: MIN_CREW_GRAPH_VERSION,
     purpose: 'Standalone pure-Rust 25-language code-graph builder (AGPL-3.0-only) producing .crew/graph.json',
     homepage: CREW_GRAPH_REPO_URL,
     releaseBaseUrl: CREW_GRAPH_RELEASE_BASE_URL,
@@ -268,6 +271,36 @@ function sanitizeBrief(raw, maxLen = 180) {
     return '[redacted]';
   }
   return s.trim();
+}
+
+function parseSemver(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const match = raw.match(SEMVER_RE);
+  if (!match) return null;
+  return `${Number(match[1])}.${Number(match[2])}.${Number(match[3])}`;
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  const aParts = pa.split('.').map(Number);
+  const bParts = pb.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (aParts[i] < bParts[i]) return -1;
+    if (aParts[i] > bParts[i]) return 1;
+  }
+  return 0;
+}
+
+function evaluateCrewGraphVersion(versionText, minVersion = MIN_CREW_GRAPH_VERSION) {
+  const installedVersion = parseSemver(versionText);
+  const cmp = installedVersion && minVersion ? compareSemver(installedVersion, minVersion) : null;
+  return {
+    installedVersion,
+    minVersion: minVersion || MIN_CREW_GRAPH_VERSION,
+    outdated: cmp !== null && cmp < 0,
+  };
 }
 
 function isEnclaveActive(opts, env = process.env) {
@@ -720,6 +753,7 @@ function parseArgs(argv = []) {
     dryRun: false,
     enclave: false,
     checkOnly: false,
+    upgrade: false,
     json: false,
     help: false,
     outPath: null,
@@ -739,6 +773,8 @@ function parseArgs(argv = []) {
       opts.enclave = true;
     } else if (tok === '--check' || tok === '--status') {
       opts.checkOnly = true;
+    } else if (tok === '--upgrade') {
+      opts.upgrade = true;
     } else if (tok === '--json') {
       opts.json = true;
     } else if (tok === '--tools') {
@@ -827,6 +863,7 @@ function runInstallTools(options = {}) {
   const tools = Array.isArray(options.tools) ? options.tools : [...SUPPORTED_TOOLS];
   const dryRun = Boolean(options.dryRun);
   const checkOnly = Boolean(options.checkOnly);
+  const upgrade = Boolean(options.upgrade);
   const enclave = isEnclaveActive(options, env);
 
   // Validate --bin-dir via lstatSync fail-closed before probing anything.
@@ -872,10 +909,11 @@ function runInstallTools(options = {}) {
       enclave: true,
       dryRun: false,
       checkOnly: false,
+      upgrade,
       platform,
       shell: false,
       exitCode: 3,
-      reason: 'Enclave mode active: outbound package-manager installation is disabled; use --check or --dry-run offline.',
+      reason: 'Enclave mode active: outbound package-manager installation/upgrade is disabled; use --check or --dry-run offline.',
       results: specs.map((spec) => ({
         tool: spec.id,
         binary: spec.binary,
@@ -895,23 +933,43 @@ function runInstallTools(options = {}) {
   for (const spec of specs) {
     const probe = probeTool(spec, probeOpts);
     const strategy = selectInstallStrategy(spec, probeOpts);
+    const isCrewGraph = spec.id === 'crew-graph';
+    const versionInfo = isCrewGraph && probe.available
+      ? evaluateCrewGraphVersion(probe.version, spec.minVersion)
+      : (isCrewGraph ? { installedVersion: null, minVersion: spec.minVersion, outdated: false } : null);
+    const effectiveStrategyArgs = strategy
+      ? (upgrade && probe.available && strategy.manager === 'cargo' && !strategy.args.includes('--force')
+          ? [...strategy.args.slice(0, -1), '--force', strategy.args[strategy.args.length - 1]]
+          : [...strategy.args])
+      : [];
 
-    if (spec.id === 'crew-graph' && graphOwnership.ownedByFlashmob) {
+    if (isCrewGraph && graphOwnership.ownedByFlashmob) {
       if (probe.available) installedCount += 1;
+      const needsUpgradeHint = Boolean(versionInfo && (versionInfo.outdated || upgrade));
       results.push({
         tool: spec.id,
         binary: spec.binary,
         status: 'managed-by-crew-flashmob',
         installed: probe.available,
         ...(probe.available ? { version: probe.version } : {}),
+        minVersion: versionInfo.minVersion,
+        installedVersion: versionInfo.installedVersion,
+        outdated: versionInfo.outdated,
+        ...(needsUpgradeHint ? { upgradeHint: 'crew-flashmob graph upgrade' } : {}),
         managedBy: 'crew-flashmob',
         shell: false,
-        reason: 'Graph tooling is owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json); delegate via crew-flashmob graph refresh.',
+        reason: versionInfo.outdated
+          ? `crew-graph ${versionInfo.installedVersion} is below minimum ${versionInfo.minVersion} and owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json); upgrade via crew-flashmob graph upgrade.`
+          : `Graph tooling is owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json); delegate via ${graphOwnership.buildCommand}.`,
       });
       continue;
     }
 
-    if (probe.available) {
+    const prebuiltTarget = isCrewGraph
+      ? getCrewGraphReleaseTarget(platform, options.arch || process.arch)
+      : null;
+
+    if (probe.available && (!upgrade || checkOnly)) {
       installedCount += 1;
       results.push({
         tool: spec.id,
@@ -919,14 +977,16 @@ function runInstallTools(options = {}) {
         status: 'installed',
         installed: true,
         version: probe.version,
+        ...(versionInfo ? {
+          minVersion: versionInfo.minVersion,
+          installedVersion: versionInfo.installedVersion,
+          outdated: versionInfo.outdated,
+          ...(versionInfo.outdated ? { upgradeHint: 'node scripts/install-tools.js --tools crew-graph --upgrade' } : {}),
+        } : {}),
         shell: false,
       });
       continue;
     }
-
-    const prebuiltTarget = spec.id === 'crew-graph'
-      ? getCrewGraphReleaseTarget(platform, options.arch || process.arch)
-      : null;
 
     if (checkOnly) {
       missingCount += 1;
@@ -936,29 +996,39 @@ function runInstallTools(options = {}) {
         status: 'missing',
         installed: false,
         reason: probe.reason,
+        ...(versionInfo ? { minVersion: versionInfo.minVersion, installedVersion: null, outdated: false } : {}),
         shell: false,
         ...(prebuiltTarget ? { plannedPrebuiltAsset: prebuiltTarget.asset } : {}),
-        ...(strategy ? { plannedCommand: strategy.manager, plannedArgs: strategy.args } : {}),
+        ...(strategy ? { plannedCommand: strategy.manager, plannedArgs: effectiveStrategyArgs } : {}),
       });
       continue;
     }
 
     if (dryRun) {
-      missingCount += 1;
+      if (probe.available) installedCount += 1;
+      else missingCount += 1;
       results.push({
         tool: spec.id,
         binary: spec.binary,
         status: enclave ? 'enclave-dry-run' : 'dry-run',
-        installed: false,
+        ...(upgrade && probe.available ? { action: 'upgrade' } : {}),
+        installed: Boolean(probe.available),
+        ...(probe.available ? { version: probe.version } : {}),
+        ...(versionInfo ? {
+          minVersion: versionInfo.minVersion,
+          installedVersion: versionInfo.installedVersion,
+          outdated: versionInfo.outdated,
+          ...(versionInfo.outdated ? { upgradeHint: 'node scripts/install-tools.js --tools crew-graph --upgrade' } : {}),
+        } : {}),
         shell: false,
         managerAvailable: Boolean(strategy && strategy.available),
         ...(prebuiltTarget ? { plannedPrebuiltAsset: prebuiltTarget.asset, plannedReleaseUrl: prebuiltTarget.url } : {}),
-        ...(strategy ? { plannedCommand: strategy.manager, plannedArgs: strategy.args } : {}),
+        ...(strategy ? { plannedCommand: strategy.manager, plannedArgs: effectiveStrategyArgs } : {}),
       });
       continue;
     }
 
-    if (spec.id === 'crew-graph') {
+    if (isCrewGraph) {
       const prebuiltRes = installCrewGraphPrebuilt({
         platform,
         arch: options.arch || process.arch,
@@ -971,6 +1041,9 @@ function runInstallTools(options = {}) {
           ...probeOpts,
           binDir: validatedBinDir || path.dirname(prebuiltRes.destPath),
         });
+        const postVersionInfo = postPrebuilt.available
+          ? evaluateCrewGraphVersion(postPrebuilt.version, spec.minVersion)
+          : { installedVersion: null, minVersion: spec.minVersion, outdated: false };
         installedCount += 1;
         results.push({
           tool: spec.id,
@@ -978,6 +1051,9 @@ function runInstallTools(options = {}) {
           status: 'installed',
           installed: true,
           version: postPrebuilt.available ? postPrebuilt.version : 'prebuilt-verified',
+          minVersion: postVersionInfo.minVersion,
+          installedVersion: postVersionInfo.installedVersion,
+          outdated: postVersionInfo.outdated,
           manager: 'github-release-sha256',
           asset: prebuiltRes.asset,
           sha256: prebuiltRes.sha256,
@@ -1016,7 +1092,7 @@ function runInstallTools(options = {}) {
     }
 
     // Execute package manager directly with shell: false and scrubbed child env.
-    const execRes = runDirectSubprocess(strategy.managerResolved, strategy.args, {
+    const execRes = runDirectSubprocess(strategy.managerResolved, effectiveStrategyArgs, {
       cwd,
       env,
       timeoutMs: INSTALL_TIMEOUT_MS,
@@ -1102,15 +1178,16 @@ function formatHelpText() {
     'EdgeLord Optional Local Tool Installer (zero remote shell-pipe downloads, shell: false, enclave-safe)',
     '',
     'Usage:',
-    '  node scripts/install-tools.js [--tools <all|csv>] [--dry-run] [--check] [--enclave] [--bin-dir <dir>] [--out <path>] [--json]',
+    '  node scripts/install-tools.js [--tools <all|csv>] [--dry-run] [--check] [--upgrade] [--enclave] [--bin-dir <dir>] [--out <path>] [--json]',
     '',
     `Supported tools: ${SUPPORTED_TOOLS.join(', ')}`,
     '',
     'Options:',
     '  --tools <all|csv>   Tools to inspect or install (default: all)',
     '  --dry-run           Preview package-manager commands without executing or writing',
-    '  --check, --status   Check local availability without installing anything',
-    '  --enclave           Enforce air-gapped enclave mode (blocks all network installs)',
+    '  --check, --status   Check local availability & minimum versions offline without installing',
+    '  --upgrade           Upgrade installed tools (e.g., crew-graph < 0.4.0); blocked under --enclave',
+    '  --enclave           Enforce air-gapped enclave mode (blocks all network installs/upgrades)',
     '  --bin-dir <dir>     Optional trusted local bin directory (lstatSync fail-closed)',
     '  --out <path>        Write JSON report atomically (O_NOFOLLOW; skipped on --dry-run)',
     '  --json              Emit bounded (<= 8192 B) sanitized JSON summary',
@@ -1125,11 +1202,15 @@ function formatHumanReport(report) {
   ];
   if (report.reason) lines.push(`  Note: ${report.reason}`);
   for (const r of report.results || []) {
-    const detail = r.version
+    const baseDetail = r.version
       ? `v=${r.version}`
       : r.plannedCommand
         ? `plan: ${r.plannedCommand} ${(r.plannedArgs || []).join(' ')}`
         : r.reason || '';
+    const outdatedNote = r.outdated && r.upgradeHint
+      ? ` (outdated < ${r.minVersion}; run: ${r.upgradeHint})`
+      : '';
+    const detail = `${baseDetail}${outdatedNote}`;
     lines.push(`  - ${r.tool} (${r.binary}): ${r.status}${detail ? ` — ${detail}` : ''}`);
   }
   return lines.join('\n') + '\n';
@@ -1195,9 +1276,13 @@ module.exports = {
   TOOL_CATALOG,
   SUPPORTED_TOOLS,
   MANAGER_VERSION_ARGS,
+  MIN_CREW_GRAPH_VERSION,
   CREW_GRAPH_RELEASE_BASE_URL,
   CREW_GRAPH_RELEASE_TARGETS,
   ToolInstallerError,
+  parseSemver,
+  compareSemver,
+  evaluateCrewGraphVersion,
   isEnclaveActive,
   verifyPathNoSymlinkLstat,
   resolveExecutable,

@@ -574,6 +574,18 @@ function readRepoGraphOwner(cwd) {
   }
 }
 
+function hasCanonicalCrewGraph(cwd) {
+  if (!cwd) return false;
+  const resolvedCwd = path.resolve(cwd);
+  const crewGraphPath = path.join(resolvedCwd, CREW_GRAPH_REL_PATH);
+  try {
+    assertNoAncestorSymlinks(crewGraphPath, '.crew/graph.json', resolvedCwd);
+    return isRegularNonSymlinkFile(crewGraphPath, true);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve Option A graph ownership state across `$CREW_CONFIG_DIR/graph-owner.json`
  * and local `.crew/graph.json`.
@@ -600,11 +612,14 @@ function resolveGraphOwnership(cwd = process.cwd(), env = process.env, options =
     };
   }
 
-  const repoOwner = readRepoGraphOwner(cwd);
+  const hasGraph = hasCanonicalCrewGraph(cwd);
+  const repoOwner = hasGraph ? readRepoGraphOwner(cwd) : null;
   const ownedByFlashmob = Boolean(globalOwner.ownedByFlashmob || repoOwner === FLASHMOB_OWNER);
   const effectiveOwner = ownedByFlashmob
     ? FLASHMOB_OWNER
     : (globalOwner.owner || repoOwner || PERSONA_GRAPH_OWNER);
+  const flashmobSubcommand = hasGraph ? 'refresh' : 'build';
+  const flashmobDisplay = `crew-flashmob graph ${flashmobSubcommand}`;
 
   return {
     owner: effectiveOwner,
@@ -613,28 +628,31 @@ function resolveGraphOwnership(cwd = process.cwd(), env = process.env, options =
     symlinkRejected,
     globalOwner,
     repoOwner,
+    hasCanonicalGraph: hasGraph,
     buildCommand: ownedByFlashmob
-      ? 'crew-flashmob graph refresh'
+      ? flashmobDisplay
       : `crew-graph build --json --owner ${PERSONA_GRAPH_OWNER} --respect-owner`,
-    delegateCommand: ownedByFlashmob ? 'crew-flashmob graph refresh' : null,
+    delegateCommand: ownedByFlashmob ? flashmobDisplay : null,
   };
 }
 
 /**
  * Return the safe command + argv array for building/refreshing `.crew/graph.json`.
- * Yields writes to `crew-flashmob graph refresh` when CrewFlashMob owns the graph;
+ * Yields writes to `crew-flashmob graph build` (when `.crew/graph.json` is missing)
+ * or `crew-flashmob graph refresh` (when present) when CrewFlashMob owns the graph;
  * passes `--owner edgelord --respect-owner` in solo persona mode.
  */
 function buildCrewGraphCommand(cwd = process.cwd(), env = process.env, options = {}) {
   const ownership = resolveGraphOwnership(cwd, env, options);
   if (ownership.ownedByFlashmob) {
+    const subcommand = ownership.hasCanonicalGraph ? 'refresh' : 'build';
     return {
       delegate: true,
       readOnly: true,
       owner: FLASHMOB_OWNER,
       command: 'crew-flashmob',
-      args: ['graph', 'refresh'],
-      display: 'crew-flashmob graph refresh',
+      args: ['graph', subcommand],
+      display: `crew-flashmob graph ${subcommand}`,
     };
   }
   return {

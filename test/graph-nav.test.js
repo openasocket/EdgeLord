@@ -104,27 +104,40 @@ test('standalone EdgeLord instructions enforce validate-environment-first lazy-l
 
     const graphBlock = graphLines.join('\n');
     for (const required of [
-      'command -v crew-graph st',
-      'test -f .crew/graph.json',
-      'st graph stats',
+      'CREW_GRAPH_NAVIGATION_MODE=disabled',
+      'command -v crew-graph',
+      '.crew/graph.json',
+      'crew-flashmob graph build',
+      '$CREW_CONFIG_DIR/graph-owner.json',
+      'owner: "crew-flashmob"',
+      'crew-graph build --json --owner edgelord --respect-owner',
       'graph-navigation.md',
       '$CREW_GRAPH_NAVIGATION_PROMPT',
       'executiveModel.graphNavigationPromptPath',
       '$CREW_CONFIG_DIR/registry.json',
-      'crew-graph build --json --owner edgelord --respect-owner',
-      'crew-flashmob graph refresh',
+      'GRAPH-ABSENT: reason=',
+      'COVERAGE',
     ]) {
       assert.ok(graphBlock.includes(required), `${rel} graph nav pointer missing required token: ${required}`);
     }
 
-    const validateGraphIdx = graphBlock.search(/validate/i);
+    // Must never AND `command -v crew-graph` with `test -f .crew/graph.json` to skip before bootstrapping
+    assert.strictEqual(
+      /test\s+-f\s+\.crew\/graph\.json/.test(graphBlock),
+      false,
+      `${rel} must not gate out crew-graph bootstrap with self-defeating "test -f .crew/graph.json"`
+    );
+    assert.match(graphBlock, /skip\s+non-code\/single-file\/literal-grep/i, `${rel} must skip non-code/single-file/literal-grep tasks`);
+    assert.match(graphBlock, /if\s+`\.crew\/graph\.json`\s+missing,\s+bootstrap/i, `${rel} must bootstrap missing .crew/graph.json`);
+
+    const validateGraphIdx = graphBlock.search(/validate\s+`command -v crew-graph`/i);
+    const bootstrapGraphIdx = graphBlock.search(/bootstrap/i);
     const lazyGraphIdx = graphBlock.search(/lazy-load\s+`graph-navigation\.md`/i);
     assert.ok(
-      validateGraphIdx !== -1 && lazyGraphIdx !== -1 && validateGraphIdx < lazyGraphIdx,
-      `${rel} must require validating environment BEFORE lazy-loading graph-navigation.md`
+      validateGraphIdx !== -1 && bootstrapGraphIdx !== -1 && lazyGraphIdx !== -1 &&
+      validateGraphIdx < bootstrapGraphIdx && bootstrapGraphIdx < lazyGraphIdx,
+      `${rel} must validate command -v crew-graph -> bootstrap missing .crew/graph.json -> lazy-load graph-navigation.md`
     );
-    assert.match(graphBlock, /only when configured & active/i, `${rel} must gate graph lazy-load to configured & active repos only`);
-    assert.match(graphBlock, /skip cleanly on non-code\/unconfigured repos/i, `${rel} must include explicit skip-on-non-code/unconfigured-repo rule`);
     assert.match(graphBlock, /absent edges never prove/i, `${rel} must preserve EdgeLord invariant that missing graph edges never prove safety`);
 
     // 2. SlopTimize (`st`) lazy-load contract
@@ -760,6 +773,19 @@ test('Option A graph discovery precedence (.crew > .propellerhead-graph > rustyg
     assert.strictEqual(delegateCmd.readOnly, true);
     assert.strictEqual(delegateCmd.command, 'crew-flashmob');
     assert.deepStrictEqual(delegateCmd.args, ['graph', 'refresh']);
+
+    // 5b. When CrewFlashMob owns the graph and .crew/graph.json is missing, bootstrap command is `crew-flashmob graph build`
+    const missingGraphRepo = path.join(tmp, 'repo-missing-graph');
+    fs.mkdirSync(missingGraphRepo, { recursive: true });
+    const missingOwnership = resolveGraphOwnership(missingGraphRepo, env);
+    assert.strictEqual(missingOwnership.ownedByFlashmob, true);
+    assert.strictEqual(missingOwnership.hasCanonicalGraph, false);
+    assert.strictEqual(missingOwnership.buildCommand, 'crew-flashmob graph build');
+    const bootstrapCmd = buildCrewGraphCommand(missingGraphRepo, env);
+    assert.strictEqual(bootstrapCmd.delegate, true);
+    assert.strictEqual(bootstrapCmd.command, 'crew-flashmob');
+    assert.deepStrictEqual(bootstrapCmd.args, ['graph', 'build']);
+    assert.strictEqual(bootstrapCmd.display, 'crew-flashmob graph build');
 
     const probe = probeToolingEnvironment(repo, env);
     assert.strictEqual(probe.crewGraphAvailable, true);
