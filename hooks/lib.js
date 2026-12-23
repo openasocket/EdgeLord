@@ -63,7 +63,15 @@ function crewConfigDir(env = process.env) {
 
 function claudeDir(env = process.env) {
   const safeEnv = env || process.env;
-  return safeEnv.CLAUDE_CONFIG_DIR || path.join(getHomeDir(safeEnv), '.claude');
+  const raw = typeof safeEnv.CLAUDE_CONFIG_DIR === 'string' ? safeEnv.CLAUDE_CONFIG_DIR.trim() : '';
+  return raw ? path.resolve(raw) : path.join(getHomeDir(safeEnv), '.claude');
+}
+
+function claudeFallbackDirs(env = process.env) {
+  const safeEnv = env || process.env;
+  const active = path.resolve(claudeDir(safeEnv));
+  const defaultRoot = path.resolve(path.join(getHomeDir(safeEnv), '.claude'));
+  return active === defaultRoot ? [active] : [active, defaultRoot];
 }
 
 function estimateTokens(text) {
@@ -297,6 +305,7 @@ module.exports = {
   resolveCrewConfigDir,
   getPersonaRegistryDir,
   claudeDir,
+  claudeFallbackDirs,
   estimateTokens,
   truncateToTokenBudget,
   atomicWriteFile,

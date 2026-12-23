@@ -124,7 +124,7 @@ function mergeCursorHooksJson(existing, pluginId, pluginDir) {
   return base;
 }
 
-function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, syncItems = [] }) {
+function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, noHooks = false, syncItems = [] }) {
   const resolvedHome = home || (env && (env.HOME || env.USERPROFILE)) || os.homedir();
   const cursorRoot = resolveCursorRoot(resolvedHome, env);
   const binPath = findCursorBinary(env);
@@ -261,14 +261,17 @@ function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home
     }
   }
 
-  // Idempotently merge Cursor hooks into ~/.cursor/hooks.json (preserving sibling personas & user hooks; fail closed on corrupt JSON)
-  const hooksFile = path.join(cursorRoot, 'hooks.json');
-  assertNoAncestorSymlinks(hooksFile, 'cursor hooks.json', cursorRoot);
-  assertNotSymlinkIfExists(hooksFile, 'cursor hooks.json');
-  const rawHooks = readRegularFileBoundedIfExists(hooksFile, MAX_HOOKS_JSON_BYTES, 'cursor hooks.json', cursorRoot);
-  const existingHooks = rawHooks !== null ? parsePlainJsonObject(rawHooks, 'cursor hooks.json') : {};
-  const mergedHooks = mergeCursorHooksJson(existingHooks, pluginId, pluginDest);
-  writeAtomicNoFollow(hooksFile, JSON.stringify(mergedHooks, null, 2) + '\n', 'cursor hooks.json', 0o600, cursorRoot);
+  // Idempotently merge Cursor hooks into ~/.cursor/hooks.json (preserving sibling personas & user hooks; fail closed on corrupt JSON).
+  // Skip hook registration when managed/noHooks mode is active.
+  if (!noHooks) {
+    const hooksFile = path.join(cursorRoot, 'hooks.json');
+    assertNoAncestorSymlinks(hooksFile, 'cursor hooks.json', cursorRoot);
+    assertNotSymlinkIfExists(hooksFile, 'cursor hooks.json');
+    const rawHooks = readRegularFileBoundedIfExists(hooksFile, MAX_HOOKS_JSON_BYTES, 'cursor hooks.json', cursorRoot);
+    const existingHooks = rawHooks !== null ? parsePlainJsonObject(rawHooks, 'cursor hooks.json') : {};
+    const mergedHooks = mergeCursorHooksJson(existingHooks, pluginId, pluginDest);
+    writeAtomicNoFollow(hooksFile, JSON.stringify(mergedHooks, null, 2) + '\n', 'cursor hooks.json', 0o600, cursorRoot);
+  }
 
   return {
     harness: 'Cursor',
@@ -279,7 +282,9 @@ function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home
     pruned: [],
     targets: [pluginDest],
     copiedCount,
-    action: `synced plugin, rules, skills, agents & hooks -> v${version}`,
+    action: noHooks
+      ? `synced plugin, rules, skills & agents (--no-hooks) -> v${version}`
+      : `synced plugin, rules, skills, agents & hooks -> v${version}`,
   };
 }
 

@@ -142,6 +142,45 @@ function safeExists(targetPath) {
   }
 }
 
+function safeNonSymlinkExists(targetPath, stopDir = null) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  try {
+    assertNoAncestorSymlinks(targetPath, 'claude plugin path', stopDir);
+    const st = fs.lstatSync(path.resolve(targetPath));
+    return !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function readClaudeEnabledPluginsSafe(rootDir, stopDir = null) {
+  try {
+    const claudeSettingsPath = path.join(rootDir, 'settings.json');
+    const rawSettings = readRegularFileBoundedIfExists(
+      claudeSettingsPath,
+      MAX_CLAUDE_SETTINGS_BYTES,
+      'claude settings.json',
+      stopDir
+    );
+    if (rawSettings !== null) {
+      const parsed = JSON.parse(rawSettings);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.enabledPlugins &&
+        typeof parsed.enabledPlugins === 'object' &&
+        !Array.isArray(parsed.enabledPlugins)
+      ) {
+        return parsed.enabledPlugins;
+      }
+    }
+  } catch {
+    /* ignore malformed or unsafe settings */
+  }
+  return null;
+}
+
 function safeReadDirLower(dirPath) {
   if (!safeExists(dirPath)) return null;
   try {
@@ -397,8 +436,17 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   }
 
   const home = getHomeDir(safeEnv);
+  const resolvedHome = path.resolve(home);
   const xdgConfig = safeEnv.XDG_CONFIG_HOME || path.join(home, '.config');
-  const claudeRoot = safeEnv.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+  const rawClaudeConfigDir =
+    typeof safeEnv.CLAUDE_CONFIG_DIR === 'string' ? safeEnv.CLAUDE_CONFIG_DIR.trim() : '';
+  const defaultClaudeRoot = path.resolve(path.join(home, '.claude'));
+  const claudeRoot = rawClaudeConfigDir ? path.resolve(rawClaudeConfigDir) : defaultClaudeRoot;
+  const claudeStopDir =
+    claudeRoot === resolvedHome || claudeRoot.startsWith(`${resolvedHome}${path.sep}`)
+      ? resolvedHome
+      : null;
+  const claudeFallbackRoot = claudeRoot !== defaultClaudeRoot ? defaultClaudeRoot : null;
   const codexRoot = safeEnv.CODEX_HOME || path.join(home, '.codex');
   const copilotRoot = safeEnv.COPILOT_HOME || path.join(home, '.copilot');
   const grokRoot = path.join(home, '.grok');
@@ -437,6 +485,12 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   const harnessRootExists = (h) => {
     if (h === 'pi') return safeExists(path.join(home, '.pi')) || safeExists(path.join(home, '.omp'));
     if (h === 'opencode') return openCodeDirs.some((d) => safeExists(d));
+    if (h === 'claude') {
+      return (
+        safeNonSymlinkExists(claudeRoot, claudeStopDir) ||
+        Boolean(claudeFallbackRoot && safeNonSymlinkExists(claudeFallbackRoot, resolvedHome))
+      );
+    }
     return Boolean(harnessRootFor[h] && safeExists(harnessRootFor[h]));
   };
   const scopedHarness =
@@ -454,18 +508,11 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
   }
 
   let claudeEnabled = null;
+  let claudeFallbackEnabled = null;
   if (shouldScan('claude')) {
-    const claudeSettingsPath = path.join(claudeRoot, 'settings.json');
-    try {
-      const rawSettings = readRegularFileBoundedIfExists(claudeSettingsPath, MAX_CLAUDE_SETTINGS_BYTES, 'claude settings.json');
-      if (rawSettings !== null) {
-        const parsed = JSON.parse(rawSettings);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.enabledPlugins && typeof parsed.enabledPlugins === 'object' && !Array.isArray(parsed.enabledPlugins)) {
-          claudeEnabled = parsed.enabledPlugins;
-        }
-      }
-    } catch {
-      /* ignore malformed or unsafe settings */
+    claudeEnabled = readClaudeEnabledPluginsSafe(claudeRoot, claudeStopDir);
+    if (claudeFallbackRoot) {
+      claudeFallbackEnabled = readClaudeEnabledPluginsSafe(claudeFallbackRoot, resolvedHome);
     }
   }
 
@@ -482,7 +529,7 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
       continue;
     }
 
-    // 1. Claude Code (.claude)
+    // 1. Claude Code (active CLAUDE_CONFIG_DIR first, safe read-only fallback to ~/.claude)
     if (shouldScan('claude')) {
       if (claudeEnabled && claudeEnabled[`${id}@${id}`] === true) {
         detected.add(id);
@@ -494,12 +541,31 @@ function detectCrewEnsemble(selfId = 'edgelord', cwd = process.cwd(), env = proc
       );
       if (
         !claudeExplicitlyDisabled &&
-        (safeExists(path.join(claudeRoot, 'plugins', 'marketplaces', id)) ||
-          safeExists(path.join(claudeRoot, 'plugins', 'cache', id)))
+        (safeNonSymlinkExists(path.join(claudeRoot, 'plugins', 'marketplaces', id), claudeStopDir) ||
+          safeNonSymlinkExists(path.join(claudeRoot, 'plugins', 'cache', id), claudeStopDir))
       ) {
         detected.add(id);
         detectedHarnesses.add('claude');
         continue;
+      }
+      if (!claudeExplicitlyDisabled && claudeFallbackRoot) {
+        if (claudeFallbackEnabled && claudeFallbackEnabled[`${id}@${id}`] === true) {
+          detected.add(id);
+          detectedHarnesses.add('claude');
+          continue;
+        }
+        const fallbackDisabled = Boolean(
+          claudeFallbackEnabled && claudeFallbackEnabled[`${id}@${id}`] === false
+        );
+        if (
+          !fallbackDisabled &&
+          (safeNonSymlinkExists(path.join(claudeFallbackRoot, 'plugins', 'marketplaces', id), resolvedHome) ||
+            safeNonSymlinkExists(path.join(claudeFallbackRoot, 'plugins', 'cache', id), resolvedHome))
+        ) {
+          detected.add(id);
+          detectedHarnesses.add('claude');
+          continue;
+        }
       }
     }
 
