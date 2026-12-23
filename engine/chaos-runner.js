@@ -38,6 +38,10 @@ const {
   DatasetError,
   getFuzzVectorsForSlice,
 } = require('./datasets');
+const {
+  capToonPayload,
+  parseOutputFormatFlag,
+} = require('./toon-format');
 
 const MAX_SUMMARY_BYTES = 8192;
 const DEFAULT_SEED = 0x5eed1337;
@@ -47,6 +51,7 @@ const DEFAULT_DATASET_SAMPLE_LIMIT = 32;
 const MAX_DATASET_SAMPLE_LIMIT = 256;
 const MAX_REPRODUCER_PREVIEW_CHARS = 240;
 const MAX_REPRODUCERS_IN_SUMMARY = 16;
+const MAX_TOON_REPRODUCERS_IN_SUMMARY = 256;
 const STALE_DEAD_PID = 999999999;
 const SAFE_TARGET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -2165,6 +2170,33 @@ function deepSanitizeString(raw, maxLen = MAX_REPRODUCER_PREVIEW_CHARS) {
   return cleaned;
 }
 
+function normalizeReproducersForToon(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (!items.every((it) => it && typeof it === 'object' && !Array.isArray(it))) {
+    return items;
+  }
+  const hasCategory = items.some((it) => it.category !== undefined);
+  const hasRung = items.some((it) => it.rung !== undefined);
+  const hasVector = items.some((it) => it.vector !== undefined);
+  const hasDetail = items.some((it) => it.detail !== undefined);
+  const hasError = items.some((it) => it.error !== undefined);
+  const hasShrink = items.some((it) => it.shrink && typeof it.shrink === 'object');
+
+  return items.map((it) => ({
+    ...(hasCategory ? { category: it.category !== undefined ? it.category : null } : {}),
+    ...(hasRung ? { rung: it.rung !== undefined ? it.rung : null } : {}),
+    ...(hasVector ? { vector: it.vector !== undefined ? it.vector : null } : {}),
+    ...(hasDetail ? { detail: it.detail !== undefined ? it.detail : null } : {}),
+    ...(hasError ? { error: it.error !== undefined ? it.error : null } : {}),
+    ...(hasShrink
+      ? {
+          shrunk: Boolean(it.shrink && it.shrink.shrunk),
+          minimizedSize: it.shrink && Number.isFinite(it.shrink.minimizedSize) ? it.shrink.minimizedSize : null,
+        }
+      : {}),
+  }));
+}
+
 function sanitizeReproducerEntry(entry, maxTextLen = MAX_REPRODUCER_PREVIEW_CHARS) {
   if (typeof entry === 'string') {
     const wasLong = entry.length > maxTextLen;
@@ -2275,6 +2307,7 @@ function sanitizeRunId(rawId, fallbackPrefix = 'el') {
  */
 function compactSummary(report = {}, options = {}) {
   const src = report && typeof report === 'object' ? report : {};
+  const outputFormat = parseOutputFormatFlag(options.format, 'json');
   const maxBytes = Math.max(
     256,
     Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(options.maxBytes) || MAX_SUMMARY_BYTES))
@@ -2325,8 +2358,9 @@ function compactSummary(report = {}, options = {}) {
         }))
         : [];
 
-  let truncated = rawBytes > maxBytes;
-  const maxInitialRepros = Math.min(sourceReproducers.length, MAX_REPRODUCERS_IN_SUMMARY);
+  let truncated = outputFormat === 'json' ? rawBytes > maxBytes : false;
+  const reproducerCap = outputFormat === 'toon' ? MAX_TOON_REPRODUCERS_IN_SUMMARY : MAX_REPRODUCERS_IN_SUMMARY;
+  const maxInitialRepros = Math.min(sourceReproducers.length, reproducerCap);
   if (sourceReproducers.length > maxInitialRepros) truncated = true;
 
   const minimalReproducers = [];
@@ -2421,8 +2455,11 @@ function compactSummary(report = {}, options = {}) {
     }
   };
 
-  // Progressive trimming loop enforcing hard <= maxBytes UTF-8 cap.
-  enforceByteCap();
+  // Progressive trimming loop enforcing hard <= maxBytes UTF-8 cap (JSON mode only;
+  // TOON mode caps AFTER TOON encoding via capToonPayload so denser rows fit under 8 KiB).
+  if (outputFormat === 'json') {
+    enforceByteCap();
+  }
 
   // Final OPSEC sweep across serialized JSON to guarantee zero sensitive leaks.
   const serialized = JSON.stringify(summary);
@@ -2432,7 +2469,20 @@ function compactSummary(report = {}, options = {}) {
     }
     summary.minimalReproducers = summary.minimalReproducers.map((item) => {
       const s = typeof item === 'string' ? item : JSON.stringify(item);
-      return findSensitiveViolation(s) ? '[redacted]' : item;
+      if (!findSensitiveViolation(s)) return item;
+      if (outputFormat === 'toon' && item && typeof item === 'object' && !Array.isArray(item)) {
+        const safeCat = typeof item.category === 'string' && !findSensitiveViolation(item.category)
+          ? item.category
+          : 'redacted';
+        return {
+          ...(item.category !== undefined ? { category: safeCat } : {}),
+          ...(item.rung !== undefined ? { rung: item.rung } : {}),
+          vector: '[redacted]',
+          ...(item.detail !== undefined ? { detail: '[redacted]' } : {}),
+          ...(item.error !== undefined ? { error: '[redacted]' } : {}),
+        };
+      }
+      return '[redacted]';
     });
     if (summary.rawLogPath && findSensitiveViolation(summary.rawLogPath)) {
       summary.rawLogPath = '.local/edgelord/redacted.json';
@@ -2449,10 +2499,36 @@ function compactSummary(report = {}, options = {}) {
       delete summary.cargoFuzz;
     }
     // Re-enforce byte budget in case OPSEC redactions expanded serialized byte length.
-    enforceByteCap();
+    if (outputFormat === 'json') {
+      enforceByteCap();
+    }
+  }
+
+  if (outputFormat === 'toon') {
+    summary.minimalReproducers = normalizeReproducersForToon(summary.minimalReproducers);
   }
 
   return summary;
+}
+
+function serializeSummaryToon(summary, maxBytes = MAX_SUMMARY_BYTES) {
+  const limit = Math.max(
+    256,
+    Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(maxBytes) || MAX_SUMMARY_BYTES))
+  );
+  const src = summary && typeof summary === 'object' ? summary : { status: 'FAULT', truncated: true };
+  let out = `${capToonPayload(src, limit - 1)}\n`;
+  if (findSensitiveViolation(out, src) || findSecret(out, 'full') || findSourceDlpViolation(out)) {
+    const minimal = {
+      id: sanitizeRunId(src.id, 'el'),
+      status: typeof src.status === 'string' ? deepSanitizeString(src.status, 32) : 'FAULT',
+      vectorsFired: Math.max(0, Math.floor(Number(src.vectorsFired) || 0)),
+      faults: Math.max(0, Math.floor(Number(src.faults) || 0)),
+      truncated: true,
+    };
+    out = `${capToonPayload(minimal, limit - 1)}\n`;
+  }
+  return out;
 }
 
 module.exports = {
@@ -2473,4 +2549,5 @@ module.exports = {
   parseCargoFuzzOutput,
   runCargoFuzzAdapter,
   compactSummary,
+  serializeSummaryToon,
 };

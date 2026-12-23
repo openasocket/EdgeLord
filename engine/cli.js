@@ -65,6 +65,11 @@ const {
   auditDiff,
 } = require('./static-gate-audit');
 const {
+  ToonFormatError,
+  capToonPayload,
+  resolveOutputFormat,
+} = require('./toon-format');
+const {
   parseIntervalHours,
   checkAndMaybeAutoUpdate,
   updateAutoUpdateConfig,
@@ -94,6 +99,7 @@ const DATASET_VALIDATION_CODES = new Set([
   'INVALID_CWE',
   'INVALID_QUERY',
   'INVALID_LIMIT',
+  'INVALID_OUTPUT_FORMAT',
   'INVALID_PATH',
   'INVALID_CONFIG_DIR',
   'SYMLINK_REJECTED',
@@ -101,6 +107,7 @@ const DATASET_VALIDATION_CODES = new Set([
 ]);
 const SARIF_VALIDATION_CODES = new Set([
   'INVALID_PATH',
+  'INVALID_OUTPUT_FORMAT',
   'SYMLINK_REJECTED',
   'PATH_TRAVERSAL',
   'NOT_REGULAR_FILE',
@@ -423,6 +430,55 @@ function serializeBoundedJson(payload, maxBytes = MAX_SUMMARY_BYTES) {
   return line;
 }
 
+/**
+ * Serializes a TOON payload with trailing LF guaranteed <= maxBytes UTF-8 bytes
+ * (capping AFTER TOON encoding via capToonPayload) and free of sensitive pattern leaks.
+ */
+function serializeBoundedToon(payload, maxBytes = MAX_SUMMARY_BYTES) {
+  const limit = Math.max(256, Math.min(MAX_SUMMARY_BYTES, Math.floor(Number(maxBytes) || MAX_SUMMARY_BYTES)));
+  let obj = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? { ...payload }
+    : { value: sanitizeBrief(String(payload), 200) };
+
+  // Strip stale JSON byte-count field if present so TOON stays clean.
+  delete obj.outputBytes;
+
+  // Run OPSEC sanitization BEFORE TOON byte-cap trimming so redactions cannot expand past limit.
+  if (hasUnexpectedSensitiveLeak(obj)) {
+    obj = sanitizeJsonValue(obj);
+  }
+
+  let out = `${capToonPayload(obj, limit - 1)}\n`;
+
+  const inspectOut = Object.prototype.hasOwnProperty.call(obj, 'plan')
+    ? out
+        .replace(LOOPBACK_URL_MASK_RE, '<loopback-url> ')
+        .replace(LOOPBACK_ADDR_MASK_RE, '<loopback-addr>')
+    : out;
+
+  if (
+    findSensitiveViolation(inspectOut, obj) ||
+    findSecret(inspectOut, 'full') ||
+    findSourceDlpViolation(inspectOut)
+  ) {
+    const statusRaw = typeof obj.status === 'string' ? sanitizeBrief(obj.status, 32) : 'error';
+    const minimal = {
+      status: truncateUtf8Str(statusRaw, 32) || 'error',
+      ...(typeof obj.id === 'string' ? { id: truncateUtf8Str(sanitizeBrief(obj.id, 32), 32) } : {}),
+      ...(typeof obj.faults === 'number' && Number.isFinite(obj.faults) ? { faults: obj.faults } : {}),
+      ...(typeof obj.vectorsFired === 'number' && Number.isFinite(obj.vectorsFired) ? { vectorsFired: obj.vectorsFired } : {}),
+      truncated: true,
+    };
+    out = `${capToonPayload(minimal, limit - 1)}\n`;
+  }
+
+  if (Buffer.byteLength(out, 'utf8') > limit) {
+    out = `${capToonPayload({ status: 'error', truncated: true }, limit - 1)}\n`;
+  }
+
+  return out;
+}
+
 function buildErrorPayload(err, context = {}) {
   const code = (err && typeof err.code === 'string' && err.code) || 'RUNTIME_ERROR';
   const msg = sanitizeBrief((err && err.message) || String(err || 'Unknown error'), 240);
@@ -675,6 +731,8 @@ function buildFlagMap(entries) {
 const COMMON_FLAGS = [
   ['--out', { type: 'string', key: 'out' }],
   ['--json', { type: 'boolean', key: 'json' }],
+  ['--format', { type: 'string', key: 'format' }],
+  ['--toon', { type: 'boolean', key: 'toon' }],
   ['--help', { type: 'boolean', key: 'help' }],
   ['-h', { type: 'boolean', key: 'help' }],
 ];
@@ -950,10 +1008,12 @@ function formatRootHelpText() {
     '  update        Solo 24h auto-update status, config & check (defers to CrewFlashMob)',
     '',
     'Global Options:',
-    '  -h, --help      Show usage (pass after a subcommand for subcommand options)',
-    '  -v, --version   Show CLI version',
-    '  --json          Emit compact JSON summary (default output, <= 8192 UTF-8 bytes)',
-    '  --out <path>    Write full raw JSON log to explicit path (default: .local/edgelord/)',
+    '  -h, --help            Show usage (pass after a subcommand for subcommand options)',
+    '  -v, --version         Show CLI version',
+    '  --json                Emit compact JSON summary (default output, <= 8192 UTF-8 bytes)',
+    '  --format <json|toon>  Select stdout receipt format (json default; opt-in toon <= 8192 B)',
+    '  --toon                Shorthand for --format toon (conflicts with --json)',
+    '  --out <path>          Write full raw JSON log to explicit path (default: .local/edgelord/)',
     '',
     'Invariants:',
     '  - Stdout JSON is strictly capped at <= 8192 UTF-8 bytes and OPSEC-sanitized.',
@@ -1066,6 +1126,7 @@ async function handleFuzz(opts, ctx) {
     cwd: ctx.cwd,
     outPath,
     maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    format: ctx.format,
   });
 }
 
@@ -1122,6 +1183,7 @@ async function handleRace(opts, ctx) {
     cwd: ctx.cwd,
     outPath,
     maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    format: ctx.format,
   });
 }
 
@@ -1169,6 +1231,7 @@ async function handleCrashSim(opts, ctx) {
     cwd: ctx.cwd,
     outPath,
     maxBytes: MAX_JSON_PAYLOAD_BYTES,
+    format: ctx.format,
   });
 }
 
@@ -1437,6 +1500,7 @@ async function handleDatasets(opts, ctx) {
       cwd: ctx.cwd,
       env: ctx.env,
       maxBytes: MAX_SUMMARY_BYTES,
+      format: ctx.format,
     });
   } catch (err) {
     rethrowDomainError(err);
@@ -1461,6 +1525,7 @@ async function handleSarifIntake(opts, ctx) {
       writeInbox: Boolean(opts.writeInbox),
       ...(outPath !== undefined ? { outPath } : {}),
       maxBytes: MAX_SUMMARY_BYTES,
+      format: ctx.format,
     });
   } catch (err) {
     rethrowDomainError(err);
@@ -1493,6 +1558,7 @@ async function handleAuditDiff(opts, ctx) {
       cwd: ctx.cwd,
       env: ctx.env,
       maxBytes: MAX_SUMMARY_BYTES,
+      format: ctx.format,
     });
   } catch (err) {
     rethrowDomainError(err);
@@ -1673,16 +1739,24 @@ async function runCli(argv = [], options = {}) {
   }
 
   let parsedOpts;
+  let outputFormat;
   try {
     parsedOpts = parseSubcommandArgs(first, args.slice(1));
+    outputFormat = resolveOutputFormat({
+      format: parsedOpts.format,
+      toon: parsedOpts.toon === true,
+      json: parsedOpts.json === true,
+      defaultFormat: 'json',
+    });
   } catch (err) {
-    const errObj = buildErrorPayload(err, { subcommand: first });
-    const code = err && typeof err.exitCode === 'number' ? err.exitCode : 2;
+    const wrapped = err instanceof ToonFormatError ? new CliUsageError(err.message) : err;
+    const errObj = buildErrorPayload(wrapped, { subcommand: first });
+    const code = wrapped && typeof wrapped.exitCode === 'number' ? wrapped.exitCode : 2;
     return { exitCode: code, stdout: '', stderr: serializeBoundedJson(errObj), summary: null };
   }
 
   if (parsedOpts.help === true) {
-    if (parsedOpts.json === true) {
+    if (parsedOpts.json === true || outputFormat === 'toon') {
       const spec = SUBCOMMAND_SPECS.get(first);
       const helpPayload = {
         subcommand: first,
@@ -1690,18 +1764,23 @@ async function runCli(argv = [], options = {}) {
         usage: spec.usage,
         allowedFlags: [...spec.flags.keys()],
       };
-      return { exitCode: 0, stdout: serializeBoundedJson(helpPayload), stderr: '', summary: helpPayload };
+      const out = outputFormat === 'toon'
+        ? serializeBoundedToon(helpPayload, MAX_SUMMARY_BYTES)
+        : serializeBoundedJson(helpPayload, MAX_SUMMARY_BYTES);
+      return { exitCode: 0, stdout: out, stderr: '', summary: helpPayload };
     }
     return { exitCode: 0, stdout: formatSubcommandHelpText(first), stderr: '', summary: null };
   }
 
   try {
-    const summary = await handler(parsedOpts, { cwd, env });
+    const summary = await handler(parsedOpts, { cwd, env, format: outputFormat });
     if (first === 'update' && parsedOpts.background === true) {
       const exitCode = summary && summary.ok === false ? 1 : 0;
       return { exitCode, stdout: '', stderr: '', summary };
     }
-    const stdout = serializeBoundedJson(summary, MAX_SUMMARY_BYTES);
+    const stdout = outputFormat === 'toon'
+      ? serializeBoundedToon(summary, MAX_SUMMARY_BYTES)
+      : serializeBoundedJson(summary, MAX_SUMMARY_BYTES);
     const exitCode = (summary && (summary.status === 'FAULT' || summary.ok === false)) ? 1 : 0;
     return { exitCode, stdout, stderr: '', summary };
   } catch (err) {
@@ -1736,5 +1815,6 @@ module.exports = {
   CliValidationError,
   parseSubcommandArgs,
   serializeBoundedJson,
+  serializeBoundedToon,
   runCli,
 };

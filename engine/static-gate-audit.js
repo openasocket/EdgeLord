@@ -31,6 +31,12 @@ const {
   sanitizeText,
   findSensitiveViolation,
 } = require('../hooks/campaign');
+const {
+  ToonFormatError,
+  capToonPayload,
+  parseOutputFormatFlag,
+  resolveOutputFormat,
+} = require('./toon-format');
 
 const MAX_FILE_BYTES = 1024 * 1024; // 1 MiB per scanned file
 const MAX_TOTAL_AUDIT_BYTES = 16 * 1024 * 1024; // 16 MiB total bytes read per auditDiff run
@@ -1032,6 +1038,61 @@ function enforceSummaryBudgetAndOpsec(summary, maxBytes = MAX_AUDIT_SUMMARY_BYTE
   return summary;
 }
 
+function enforceSummaryOpsecOnly(summary) {
+  let json = JSON.stringify(summary);
+  if (
+    hasAnySensitiveLeak(json, summary) ||
+    (summary.outPath && hasPathSensitiveLeak(summary.outPath)) ||
+    (summary.base && hasPathSensitiveLeak(summary.base))
+  ) {
+    summary.findings = scrubFindingsForOpsec(summary.findings);
+    if (summary.outPath && hasPathSensitiveLeak(summary.outPath)) {
+      summary.outPath = 'redacted.json';
+    }
+    if (summary.base && hasPathSensitiveLeak(summary.base)) {
+      summary.base = '[redacted-ref]';
+    }
+    json = JSON.stringify(summary);
+    if (hasAnySensitiveLeak(json, summary)) {
+      throw new StaticGateAuditError(
+        'OUTPUT_OPSEC_VIOLATION',
+        'Refusing to emit audit output containing residual sensitive material',
+        null,
+        1
+      );
+    }
+  }
+  return summary;
+}
+
+function serializeAuditSummaryToon(summary, maxBytes = MAX_AUDIT_SUMMARY_BYTES) {
+  const effectiveMax =
+    Number.isInteger(maxBytes) && maxBytes >= 256
+      ? Math.min(maxBytes, MAX_AUDIT_SUMMARY_BYTES)
+      : MAX_AUDIT_SUMMARY_BYTES;
+  const payload = summary && typeof summary === 'object' ? { ...summary } : { status: 'ERROR' };
+  delete payload.outputBytes;
+  enforceSummaryOpsecOnly(payload);
+  const encoded = `${capToonPayload(payload, effectiveMax - 1)}\n`;
+  if (hasAnySensitiveLeak(encoded, payload)) {
+    throw new StaticGateAuditError(
+      'OUTPUT_OPSEC_VIOLATION',
+      'Refusing to emit TOON audit output containing residual sensitive material',
+      null,
+      1
+    );
+  }
+  if (Buffer.byteLength(encoded, 'utf8') > effectiveMax) {
+    throw new StaticGateAuditError(
+      'OUTPUT_BUDGET_EXCEEDED',
+      `TOON audit summary exceeds budget (${effectiveMax} bytes)`,
+      null,
+      1
+    );
+  }
+  return encoded;
+}
+
 function writeOptionalReportOut(outPathRaw, cwd, fullReport) {
   if (typeof outPathRaw !== 'string' || !outPathRaw.trim()) {
     throw new StaticGateAuditError('INVALID_PATH', '--out path must be a non-empty string');
@@ -1072,6 +1133,12 @@ function writeOptionalReportOut(outPathRaw, cwd, fullReport) {
 function auditDiff(options = {}) {
   const cwd = path.resolve(options.cwd || process.cwd());
   const env = options.env || process.env;
+  let outputFormat = 'json';
+  try {
+    outputFormat = parseOutputFormatFlag(options.format, 'json');
+  } catch (err) {
+    throw new StaticGateAuditError('USAGE_ERROR', err && err.message ? err.message : String(err), null, 2);
+  }
   const maxBytes =
     Number.isInteger(options.maxBytes) && options.maxBytes >= 256
       ? Math.min(options.maxBytes, MAX_AUDIT_SUMMARY_BYTES)
@@ -1201,9 +1268,14 @@ function auditDiff(options = {}) {
     countsByCategory,
     ...(safeOutPath ? { outPath: safeOutPath } : {}),
     truncated: scanBudgetTruncated,
-    outputBytes: 0,
+    ...(outputFormat === 'json' ? { outputBytes: 0 } : {}),
     findings: [],
   };
+
+  if (outputFormat === 'toon') {
+    summary.findings = sanitizedFindings.slice();
+    return enforceSummaryOpsecOnly(summary);
+  }
 
   const budget = maxBytes - 1;
   if (sanitizedFindings.length > 0) {
@@ -1234,7 +1306,10 @@ function auditDiff(options = {}) {
 
 function parseCliArgs(argv) {
   const args = Array.isArray(argv) ? argv : [];
-  const opts = { json: true };
+  const opts = { json: true, outputFormat: 'json' };
+  let explicitJson = false;
+  let explicitToon = false;
+  let rawFormat;
 
   for (let i = 0; i < args.length; i += 1) {
     const tok = String(args[i]);
@@ -1243,7 +1318,12 @@ function parseCliArgs(argv) {
       continue;
     }
     if (tok === '--json') {
+      explicitJson = true;
       opts.json = true;
+      continue;
+    }
+    if (tok === '--toon') {
+      explicitToon = true;
       continue;
     }
     const eqIdx = tok.indexOf('=');
@@ -1268,6 +1348,8 @@ function parseCliArgs(argv) {
       opts.cwd = readValue();
     } else if (flag === '--out') {
       opts.out = readValue();
+    } else if (flag === '--format') {
+      rawFormat = readValue();
     } else if (flag === '--max-bytes') {
       const n = Number(readValue());
       if (!Number.isInteger(n) || n < 256 || n > MAX_AUDIT_SUMMARY_BYTES) {
@@ -1284,6 +1366,22 @@ function parseCliArgs(argv) {
       );
     }
   }
+  try {
+    opts.outputFormat = resolveOutputFormat({
+      format: rawFormat,
+      toon: explicitToon,
+      json: explicitJson,
+      defaultFormat: 'json',
+    });
+  } catch (err) {
+    throw new StaticGateAuditError(
+      'USAGE_ERROR',
+      err instanceof ToonFormatError ? err.message : sanitizeErrorMessage(err),
+      null,
+      2
+    );
+  }
+  opts.json = opts.outputFormat === 'json';
   if (opts.files && opts.base) {
     throw new StaticGateAuditError('USAGE_ERROR', '--files and --base cannot be combined');
   }
@@ -1296,11 +1394,15 @@ if (require.main === module) {
     if (opts.help) {
       const helpObj = {
         name: 'static-gate-audit',
-        usage: 'node engine/static-gate-audit.js [--files <csv>] [--base <git-ref>] [--cwd <dir>] [--out <path>] [--json]',
+        usage: 'node engine/static-gate-audit.js [--files <csv>] [--base <git-ref>] [--cwd <dir>] [--out <path>] [--json|--format <json|toon>|--toon]',
         maxSummaryBytes: MAX_AUDIT_SUMMARY_BYTES,
         maxFileBytes: MAX_FILE_BYTES,
       };
-      process.stdout.write(JSON.stringify(helpObj) + '\n');
+      if (opts.outputFormat === 'toon') {
+        process.stdout.write(`${capToonPayload(helpObj, MAX_AUDIT_SUMMARY_BYTES - 1)}\n`);
+      } else {
+        process.stdout.write(JSON.stringify(helpObj) + '\n');
+      }
       process.exitCode = 0;
     } else {
       const summary = auditDiff({
@@ -1309,9 +1411,14 @@ if (require.main === module) {
         cwd: opts.cwd || process.cwd(),
         out: opts.out,
         maxBytes: opts.maxBytes,
+        format: opts.outputFormat,
         env: process.env,
       });
-      process.stdout.write(JSON.stringify(summary) + '\n');
+      if (opts.outputFormat === 'toon') {
+        process.stdout.write(serializeAuditSummaryToon(summary, opts.maxBytes || MAX_AUDIT_SUMMARY_BYTES));
+      } else {
+        process.stdout.write(JSON.stringify(summary) + '\n');
+      }
       process.exitCode = summary.status === 'FAULT' ? 1 : 0;
     }
   } catch (err) {
@@ -1344,5 +1451,6 @@ module.exports = {
   auditFile,
   auditDiff,
   runStaticGateAudit: auditDiff,
+  serializeAuditSummaryToon,
   parseCliArgs,
 };

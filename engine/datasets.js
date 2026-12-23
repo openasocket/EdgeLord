@@ -20,6 +20,7 @@ const {
 const { CATEGORIES } = require('../hooks/corpus');
 const { stripInvisibleChars, sanitizeText, findSensitiveViolation } = require('../hooks/campaign');
 const { hasPathDlpViolation, findSecret, findSourceDlpViolation } = require('../hooks/guard');
+const { parseOutputFormatFlag } = require('./toon-format');
 
 const MAX_DATASET_QUERY_BYTES = 8192;
 const MAX_POINTER_BYTES = 16 * 1024;
@@ -1323,6 +1324,35 @@ function enforceQueryByteBudget(result, maxBytes) {
   return result;
 }
 
+function enforceQueryOpsecOnly(result) {
+  const json = JSON.stringify(result);
+  if (
+    findSensitiveViolation(json, result) ||
+    findSecret(json, 'full') ||
+    findSourceDlpViolation(json) ||
+    hasSensitiveStringLeaf(result.records) ||
+    (result.query && hasAnySensitivePathLeak(result.query)) ||
+    (result.outPath && hasAnySensitivePathLeak(result.outPath))
+  ) {
+    result.records = result.records.map((rec) => {
+      const recStr = JSON.stringify(rec);
+      return findSensitiveViolation(recStr, rec) ||
+        findSecret(recStr, 'full') ||
+        findSourceDlpViolation(recStr) ||
+        hasSensitiveStringLeaf(rec)
+        ? { redacted: true }
+        : rec;
+    });
+    if (result.query && hasAnySensitivePathLeak(result.query)) {
+      result.query = '[redacted]';
+    }
+    if (result.outPath && hasAnySensitivePathLeak(result.outPath)) {
+      result.outPath = 'redacted.json';
+    }
+  }
+  return result;
+}
+
 /**
  * Queries a locally synced, SHA-256-verified Crew offline dataset (or graceful built-in fallback
  * when not yet synced), enforcing MAX_DATASET_QUERY_BYTES = 8192 UTF-8 byte cap with deterministic
@@ -1332,6 +1362,12 @@ function queryDataset(datasetId, opts = {}) {
   const id = validateDatasetId(datasetId);
   const spec = DATASET_CATALOG[id];
   const options = opts && typeof opts === 'object' ? opts : {};
+  let outputFormat = 'json';
+  try {
+    outputFormat = parseOutputFormatFlag(options.format, 'json');
+  } catch (err) {
+    throw new DatasetError('INVALID_OUTPUT_FORMAT', err && err.message ? err.message : String(err));
+  }
 
   if (options.query !== undefined && options.query !== null) {
     const qStr = String(options.query);
@@ -1471,7 +1507,7 @@ function queryDataset(datasetId, opts = {}) {
     hasMore: false,
     nextOffset: null,
     truncated: false,
-    outputBytes: 0,
+    ...(outputFormat === 'json' ? { outputBytes: 0 } : {}),
     ...(safeOutPath ? { outPath: safeOutPath } : {}),
     records: [],
   };
@@ -1481,6 +1517,10 @@ function queryDataset(datasetId, opts = {}) {
   result.hasMore = result.offset + result.returned < result.totalMatches;
   result.nextOffset = result.hasMore ? result.offset + result.returned : null;
   if (result.hasMore) result.truncated = true;
+
+  if (outputFormat === 'toon') {
+    return enforceQueryOpsecOnly(result);
+  }
 
   return enforceQueryByteBudget(result, maxBytes);
 }

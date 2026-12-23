@@ -42,6 +42,10 @@ const {
   MAX_SUMMARY_BYTES,
   CATEGORY_TO_RUNG,
 } = require('./chaos-runner');
+const {
+  capToonPayload,
+  parseOutputFormatFlag,
+} = require('./toon-format');
 
 const MAX_SARIF_BYTES = 8 * 1024 * 1024;
 const MAX_SARIF_SUMMARY_BYTES = MAX_SUMMARY_BYTES;
@@ -1915,6 +1919,88 @@ function writeOptionalReportOut(outPathRaw, cwd, fullReport) {
   return formatSafeRelPath(absOut, baseCwd);
 }
 
+function enforceSummaryOpsecOnly(summary) {
+  let json = JSON.stringify(summary);
+  if (hasAnySensitiveLeak(json, summary)) {
+    summary.findings = (summary.findings || []).map((f) => {
+      const s = JSON.stringify(f);
+      return hasAnySensitiveLeak(s, f)
+        ? { ruleId: scrubSarifText(f.ruleId || 'redacted', 48), fingerprint: f.fingerprint, redacted: true }
+        : f;
+    });
+    summary.reproducers = (summary.reproducers || []).map((r) => {
+      const s = JSON.stringify(r);
+      return hasAnySensitiveLeak(s, r) ? { ruleId: scrubSarifText(r.ruleId || 'redacted', 48), redacted: true } : r;
+    });
+    if (summary.sourceFile && hasPathSensitiveLeak(summary.sourceFile)) {
+      summary.sourceFile = 'redacted.sarif';
+    }
+    if (summary.outPath && hasPathSensitiveLeak(summary.outPath)) {
+      summary.outPath = 'redacted.json';
+    }
+    json = JSON.stringify(summary);
+    if (hasAnySensitiveLeak(json, summary)) {
+      throw new SarifBridgeError(
+        'INBOX_CENSOR_REJECTED',
+        'Refusing to emit SARIF summary containing residual sensitive material'
+      );
+    }
+  }
+  return summary;
+}
+
+function compactFindingsForToon(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (list.length === 0) return [];
+  const hasCwe = list.some((f) => Boolean(f.cwe));
+  const hasCve = list.some((f) => Boolean(f.cve));
+  const hasFile = list.some((f) => Boolean(f.file));
+  const hasLine = list.some((f) => f.line !== null && f.line !== undefined);
+  const hasRoute = list.some((f) => Boolean(f.route));
+  const hasKev = list.some((f) => Boolean(f.enrichment && f.enrichment.inKev));
+  const hasRansomware = list.some((f) => Boolean(f.enrichment && f.enrichment.knownRansomware));
+  const hasEpss = list.some((f) => f.enrichment && f.enrichment.epssScore !== null && f.enrichment.epssScore !== undefined);
+  const hasTop25 = list.some((f) => f.enrichment && f.enrichment.cweTop25Rank !== null && f.enrichment.cweTop25Rank !== undefined);
+
+  return list.map((f) => ({
+    priorityRank: f.priorityRank,
+    priorityTier: f.priorityTier,
+    priorityScore: f.priorityScore,
+    ruleId: f.ruleId,
+    ...(hasCwe ? { cwe: f.cwe || null } : {}),
+    ...(hasCve ? { cve: f.cve || null } : {}),
+    severity: f.severity,
+    verification: f.verification,
+    confirmed: f.confirmed,
+    isCrossBoundary: f.isCrossBoundary,
+    rung: f.rung,
+    ...(hasFile ? { file: f.file || null } : {}),
+    ...(hasLine ? { line: f.line !== null && f.line !== undefined ? f.line : null } : {}),
+    ...(hasRoute ? { route: f.route || null } : {}),
+    ...(hasKev ? { inKev: Boolean(f.enrichment && f.enrichment.inKev) } : {}),
+    ...(hasRansomware ? { knownRansomware: Boolean(f.enrichment && f.enrichment.knownRansomware) } : {}),
+    ...(hasEpss ? { epssScore: f.enrichment && f.enrichment.epssScore !== null && f.enrichment.epssScore !== undefined ? f.enrichment.epssScore : null } : {}),
+    ...(hasTop25 ? { cweTop25Rank: f.enrichment && f.enrichment.cweTop25Rank !== null && f.enrichment.cweTop25Rank !== undefined ? f.enrichment.cweTop25Rank : null } : {}),
+    fingerprint: f.fingerprint,
+    message: scrubSarifText(f.message, 120),
+  }));
+}
+
+function serializeSarifSummaryToon(summary, maxBytes = MAX_SARIF_SUMMARY_BYTES) {
+  const limit = Math.max(256, Math.min(MAX_SARIF_SUMMARY_BYTES, Math.floor(Number(maxBytes) || MAX_SARIF_SUMMARY_BYTES)));
+  const payload = summary && typeof summary === 'object' ? { ...summary } : { status: 'error' };
+  delete payload.outputBytes;
+  enforceSummaryOpsecOnly(payload);
+  const encoded = `${capToonPayload(payload, limit - 1)}\n`;
+  if (hasAnySensitiveLeak(encoded, payload)) {
+    throw new SarifBridgeError(
+      'INBOX_CENSOR_REJECTED',
+      'Refusing to emit TOON SARIF summary containing residual sensitive material'
+    );
+  }
+  return encoded;
+}
+
 function compactFindingForSummary(f) {
   return {
     priorityRank: f.priorityRank,
@@ -1960,6 +2046,12 @@ function compactFindingForSummary(f) {
  */
 function ingestSarifToInbox(sarifPath, opts = {}) {
   const options = opts && typeof opts === 'object' ? opts : {};
+  let outputFormat = 'json';
+  try {
+    outputFormat = parseOutputFormatFlag(options.format, 'json');
+  } catch (err) {
+    throw new SarifBridgeError('INVALID_OUTPUT_FORMAT', err && err.message ? err.message : String(err));
+  }
   const cwd = path.resolve(options.cwd || process.cwd());
   const env = options.env || process.env;
   const confirmedOnly = options.confirmedOnly === true;
@@ -2160,9 +2252,14 @@ function ingestSarifToInbox(sarifPath, opts = {}) {
     },
     ...(safeOutPath ? { outPath: safeOutPath } : {}),
     truncated: false,
-    outputBytes: 0,
+    ...(outputFormat === 'json' ? { outputBytes: 0 } : {}),
     findings: [],
   };
+
+  if (outputFormat === 'toon') {
+    summary.findings = compactFindingsForToon(selectedFindings);
+    return enforceSummaryOpsecOnly(summary);
+  }
 
   summary.findings = selectedFindings.map(compactFindingForSummary);
 
@@ -2185,4 +2282,5 @@ module.exports = {
   prioritizeSarifFindingsWithMeta,
   generateReproducerHarness,
   ingestSarifToInbox,
+  serializeSarifSummaryToon,
 };
